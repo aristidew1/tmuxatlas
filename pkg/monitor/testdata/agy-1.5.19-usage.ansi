@@ -1,0 +1,60 @@
+[?25l/usa
+
+[94m> /usage             [m  [2mView model quota usage[m
+  /agy-customizations  [2mComprehensive guide and reference for the Antigravity Customization System. Use to explain ho...[m
+
+  [94;1m↑/↓[90;22m Navigate · [94;1menter[90;22m Select · [94;1mtab[90;22m Complete[m[5A[6C[?25h[?25l
+
+
+[J[3A[2C[K
+
+[90m? for shortcuts[m[K[2A[2C[?25h[?25l[0 q[5A		  [90mOrchestrator (Neon)[m
+[19D[90m~[m
+
+
+
+
+
+[37;1m└ Models & Quota[m
+
+  Account: [94malice@example.com[m
+
+  ⣷  [2mLoading quota summary...[m
+
+  [94;1m↑/↓[90;22m Scroll · [94;1mpgup/pgdown[90;22m Page · [94;1mctrl+end[90;22m Bottom · [94;1mctrl+home[90;22m Top · [94;1mesc[90;22m Close[m
+[24C[2mOrchestrator (Neon)[m[3A  ⣯ ⣟ ⡿ 
+
+
+[81C[2mOrchestrator · Gemini 4 Neon · high[m[3A  ⢿ [1mGEMINI MODELS[m[K
+  [2mModels within this group: Gemini 4 Neon, Gemini 4 Carbon, Gemini 4 Argon, Gemini 4 Hydrogen, Orchestrator (Neon), Orch[m
+[K
+  [1mWeekly Limit Remaining[m[K
+[20D[[32m█████████████████████████[39;2m░░░░░░░░░░░░░░░░░░░░░░░░░[m][2m 50.51%[m
+[59D[32mRefreshes in 6d 0h 19m[m
+
+  [1mFive Hour Limit Remaining[m
+[23D[[32m██████████████████████████████████████████████████[m][2m 99.94%[m
+[59D[32mRefreshes in 3h 45m[m
+
+
+[1mCLAUDE AND GPT MODELS[m
+  [2mModels within this group: Claude Opus 5.5, Claude Sonnet 5.5, GPT-OSS 120B[m
+
+  [1mWeekly Limit Remaining[m
+[20D[[32m██████████████████████████████████████████████████[m][2m 100.00%[m
+[60D[32mQuota available[m
+
+  [1mFive Hour Limit Remaining[m
+[23D[[32m██████████████████████████████████████████████████[m][2m 100.00%[m
+[60D[32mQuota available[m
+
+
+  [90m│[39;2mWithin each group, models share a weekly limit and a 5-hour limit. Quota is[m
+  [90m│[39;2mconsumed proportionally to the cost of the tokens. Thus, limits will last[m
+  [90m│[39;2mlonger with shorter tasks or using more cost-effective models. The 5-hour[m
+  [90m│[39;2mlimit smooths out aggregate demand to fairly distribute global capacity[m
+  [90m│[39;2macross all users, while your weekly limit is tied directly to your individual[m
+  [90m│[39;2mtier.[m
+
+  [94;1m↑/↓[90;22m Scroll · [94;1mpgup/pgdown[90;22m Page · [94;1mctrl+end[90;22m Bottom · [94;1mctrl+home[90;22m Top · [94;1mesc[90;22m Close[m
+[8C[2mOrchestrator · Gemini 4 Neon · high[m[44A[41C[90m (Google AI Pro)[m[?2004h[>4;2m[?2004h[>4;2m[?2004h[>4;2m

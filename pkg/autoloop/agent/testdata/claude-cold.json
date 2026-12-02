@@ -1,0 +1,26 @@
+{
+ "type": "result",
+ "subtype": "success",
+ "is_error": false,
+ "num_turns": 1,
+ "result": "OK",
+ "session_id": "c6642743-b576-431d-97ca-6c664b0eac14",
+ "duration_ms": 1521,
+ "total_cost_usd": 0.00301064,
+ "stop_reason": "end_turn",
+ "terminal_reason": "completed",
+ "usage": {
+  "input_tokens": 2,
+  "cache_creation_input_tokens": 14500,
+  "cache_read_input_tokens": 9444,
+  "output_tokens": 32
+ },
+ "modelUsage": {
+  "claude-haiku-5-5": {
+   "inputTokens": 2,
+   "outputTokens": 32,
+   "cacheReadInputTokens": 9444,
+   "cacheCreationInputTokens": 14500
+  }
+ }
+}

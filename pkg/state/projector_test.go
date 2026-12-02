@@ -59,3 +59,29 @@ func TestReplaceHostsNoOpDoesNotAdvanceRevision(t *testing.T) {
 		t.Fatalf("second projection = %+v", result)
 	}
 }
+
+func TestReplaceHostsPreservesPaneCurrentPath(t *testing.T) {
+	coordinator := NewCoordinatorWithInstanceID("instance-a")
+	t.Cleanup(coordinator.Close)
+	_, err := coordinator.ReplaceHosts(context.Background(), []HostSnapshot{{
+		ID: "host-a", DisplayName: "local", Online: true,
+		Sessions: []*tmux.Session{{
+			ID: "$1", Name: "proj",
+			Windows: []*tmux.Window{{
+				ID: "@1", Name: "code", Index: 0, Active: true,
+				Panes: []*tmux.Pane{{ID: "%1", Index: 0, Active: true, CurrentCommand: "claude", CurrentPath: "/root/Project/Utils/tmuxatlas"}},
+			}},
+		}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := coordinator.Snapshot(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	views := snapshot.State.SessionViews()
+	if len(views) != 1 || views[0].Windows[0].Panes[0].CurrentPath != "/root/Project/Utils/tmuxatlas" {
+		t.Fatalf("pane current_path not preserved: %+v", views)
+	}
+}

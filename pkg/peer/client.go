@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -84,6 +85,37 @@ type Client struct {
 	runtimeCapabilities map[string]struct{}
 	outcomeCache        *OutcomeCache
 	dispatcher          *RequestDispatcher
+	sudo                *sudoRelay
+	sudoTerminal        *sudoTerminal
+
+	voiceMu sync.RWMutex
+	voice   VoiceEndpoint
+}
+
+// VoiceEndpoint is this agent's virtual microphone (pkg/voice.Mic).
+type VoiceEndpoint interface {
+	// ServeConn plays one browser tab's PCM frames until conn closes.
+	ServeConn(conn *websocket.Conn, id string)
+	// UseSession records that a tab is working in a tmux session.
+	UseSession(session, id string)
+}
+
+// SetVoice gives the agent a virtual microphone. Call it before Run: the hub
+// learns about voice support when the agent connects.
+func (c *Client) SetVoice(voice VoiceEndpoint) {
+	c.voiceMu.Lock()
+	defer c.voiceMu.Unlock()
+	c.voice = voice
+}
+
+// Voice returns the agent's virtual microphone, or nil when voice is off.
+func (c *Client) Voice() VoiceEndpoint {
+	if c == nil {
+		return nil
+	}
+	c.voiceMu.RLock()
+	defer c.voiceMu.RUnlock()
+	return c.voice
 }
 
 // NewClient creates a new peer client
@@ -110,6 +142,7 @@ func NewClient(hubURL string, id *identity.Identity, peerStore *identity.PeerSto
 	}
 	c.outcomeCache, _ = NewOutcomeCache(cacheConfig, nil)
 	c.ptyManager = NewPTYManager(tmuxPath, actTracker, c)
+	c.sudo = newSudoRelay(c)
 	return c
 }
 
@@ -231,7 +264,7 @@ func (c *Client) connectAndRun(ctx context.Context) error {
 
 	helloMessage, _ := NewMessage(MsgHello, HelloPayload{
 		MinVersion: RuntimeProtocolMin, MaxVersion: RuntimeProtocolMax,
-		Capabilities: RuntimeCapabilities, BuildVersion: common.VERSION,
+		Capabilities: c.helloCapabilities(), BuildVersion: common.VERSION,
 		AgentInstanceID: c.instanceID,
 	})
 	if err := conn.WriteJSON(helloMessage); err != nil {
@@ -270,6 +303,13 @@ func (c *Client) connectAndRun(ctx context.Context) error {
 	}
 	c.mu.Unlock()
 	log.WithField("generation", helloAck.Generation).Info("runtime protocol negotiated")
+	go c.sudo.resync()
+	if _, ok := c.runtimeCapabilities[CapabilitySudoTerminal]; ok && c.sudoTerminal != nil {
+		if message, err := NewMessage(MsgSudoTerminalInfo, SudoTerminalInfoPayload{UnixUser: c.sudoTerminal.user}); err == nil {
+			c.writeJSON(conn, message)
+		}
+		log.Info("sudo terminal offered to hub")
+	}
 
 	// Configure ping/pong for connection liveness detection
 	conn.SetPongHandler(func(string) error {
@@ -361,8 +401,31 @@ func (c *Client) handleHubMessage(msg *Message, conn *websocket.Conn, log *logru
 		}
 		go c.ptyManager.Open(payload)
 
+	case MsgMicOpen:
+		var payload MicOpenPayload
+		if err := json.Unmarshal(msg.Payload, &payload); err != nil {
+			log.WithError(err).Debug("invalid mic-open")
+			return
+		}
+		go c.openMic(payload)
+
 	case MsgRequestState:
 		c.sendStateUpdate(conn)
+
+	case MsgSudoReply, MsgSudoUpdate:
+		c.sudo.handle(msg)
+
+	case MsgSudoOpen:
+		if c.sudoTerminal == nil {
+			log.Warn("ignored sudo-open: this agent was not started with --sudo-terminal")
+			return
+		}
+		var payload SudoOpenPayload
+		if err := json.Unmarshal(msg.Payload, &payload); err != nil {
+			log.WithError(err).Debug("invalid sudo-open")
+			return
+		}
+		go c.sudoTerminal.Open(payload)
 
 	default:
 		log.WithField("type", msg.Type).Debug("unknown message from hub")
@@ -432,6 +495,13 @@ func (c *Client) forwardStateEvents(ctx context.Context, conn *websocket.Conn) {
 func (c *Client) forwardToolEvents(ctx context.Context, conn *websocket.Conn) {
 	ch := c.toolTracker.Subscribe()
 	defer c.toolTracker.Unsubscribe(ch)
+
+	// The hub only hears about changes, so start it off with the current state.
+	for _, evt := range c.toolTracker.GetAll() {
+		if msg, err := NewMessage(MsgToolEvent, ToolEventPayload{Event: evt}); err == nil {
+			c.writeJSON(conn, msg)
+		}
+	}
 
 	for {
 		select {
@@ -543,4 +613,34 @@ func (c *Client) RuntimeGeneration() uint64 {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.runtimeGeneration
+}
+
+// openMic connects a browser microphone relayed by the hub to this agent's
+// virtual microphone.
+func (c *Client) openMic(request MicOpenPayload) {
+	log := logrus.WithField("stream", request.StreamID)
+	voice := c.Voice()
+	if voice == nil || request.StreamID == "" || request.AttachToken == "" || request.MicID == "" ||
+		request.Generation == 0 || request.Generation != c.RuntimeGeneration() {
+		log.Warn("rejected invalid or stale microphone open")
+		return
+	}
+	u, err := hubWebSocketURL(c.HubURL(), "/ws/peer-mic")
+	if err != nil {
+		log.WithError(err).Warn("invalid hub URL for the microphone")
+		return
+	}
+	query := u.Query()
+	query.Set("stream", request.StreamID)
+	query.Set("host", c.peerMgr.LocalID())
+	query.Set("generation", strconv.FormatUint(request.Generation, 10))
+	query.Set("token", request.AttachToken)
+	u.RawQuery = query.Encode()
+	conn, _, err := websocket.DefaultDialer.Dial(u.String(), nil)
+	if err != nil {
+		log.WithError(err).Warn("failed to attach the microphone channel")
+		return
+	}
+	defer conn.Close()
+	voice.ServeConn(conn, request.MicID)
 }

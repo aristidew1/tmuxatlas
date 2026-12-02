@@ -1,29 +1,32 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
-import {
-  useTerminal,
-  type PendingTerminalPaste,
-} from '../hooks/useTerminal'
-import {
-  useTerminalDrafts,
-  type TerminalDraftStore,
-} from '../hooks/useTerminalDrafts'
-import {
-  MobileTerminalInput,
-  terminalKeys,
-  type ModifierName,
-  type ModifierState,
-} from '../lib/mobileTerminalInput'
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react'
+import { createPortal } from 'react-dom'
+import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp, CornerDownLeft, Keyboard, KeyboardOff, MessageSquareText, ShieldAlert } from 'lucide-react'
+import { useMediaQuery, COMPACT_LAYOUT_QUERY } from '../lib/useMediaQuery'
+import { useHostLabel } from '../lib/hostLabel'
+import type { Window as SessionWindow } from '../hooks/useSessions'
+import type { WorkspaceStatus } from '../workspace/model'
+import { WindowTabs } from './WindowTabs'
+import { isEditingOutsideTerminal } from '../lib/focusGuard'
+import { useTerminal, type PendingTerminalPaste } from '../hooks/useTerminal'
+import { useTerminalDrafts, type TerminalDraftStore } from '../hooks/useTerminalDrafts'
+import { MobileTerminalInput, terminalKeys, type ModifierName, type ModifierState } from '../lib/mobileTerminalInput'
 import { terminalTargetKey } from '../lib/terminalInput'
 import type { ConnectionState } from '../state/types'
-import {
-  deriveTerminalWorkspaceConnection,
-  type TerminalWorkspaceConnectionState,
-} from '../state/terminalConnection'
+import { deriveTerminalWorkspaceConnection, type TerminalWorkspaceConnectionState } from '../state/terminalConnection'
+import { useMicStream, type MicHandle, type MicLease } from '../hooks/useMicStream'
+import { readAgyVoiceStatus } from '../lib/agyVoiceStatus'
+import type { TalkAgent } from '../lib/talkAgent'
+import { RelayTalkButton, TalkButton, type DictationRelay } from './TalkButton'
+import { claimTalkKey, releaseTalkKey, useTalkKeyOwner } from '../lib/talkHotkey'
 import { TerminalCockpit } from './TerminalCockpit'
 import { TerminalContextMenu, type TerminalMenuPosition } from './TerminalContextMenu'
 import { TerminalPasteConfirmation } from './TerminalPasteConfirmation'
 import { TerminalSearchBar } from './TerminalSearchBar'
 import { MobileInputComposer } from './MobileInputComposer'
+import { hideSoftKeyboard, useSoftKeyboardOpen } from '../lib/useSoftKeyboard'
+import { SudoPanel } from './SudoPanel'
+import { useHostTrust } from '../hooks/useHostTrust'
+import { useAccountRole } from '../lib/accountContext'
 
 export interface TerminalCommandActions {
   reconnect: () => void
@@ -35,9 +38,27 @@ export interface TerminalCommandActions {
 }
 
 export interface TerminalProps {
+  embedded?: boolean
+  windows?: SessionWindow[]
+  windowAttention?: Record<number, 'error' | 'waiting'>
+  onSelectWindow?: (index: number) => void
+  onSelectPane?: (paneId: string) => void
+  onBackToSessions?: () => void
+  onHome?: () => void
+  onToggleFiles?: () => void
+  onSwitchConversation?: () => void
+  filesOpen?: boolean
+  onPreviousSession?: () => void
+  onNextSession?: () => void
+  attentionCount?: number
+  onOpenAlerts?: () => void
+  sessionStatus?: WorkspaceStatus
   sessionName: string
+  ownerName?: string | null
   hostId: string
   hostName?: string
+  activeAgent?: string
+  projectName?: string | null
   windowLabel?: string
   paneLabel?: string
   toolStatus?: string
@@ -47,6 +68,30 @@ export interface TerminalProps {
   connectionState?: TerminalWorkspaceConnectionState
   fullscreen?: boolean
   zenMode?: boolean
+  /**
+   * The session runs on the machine serving this page, where the app's shared
+   * microphone lives. Other hosts get their own stream to their agent.
+   */
+  hostLocal?: boolean
+  /** Whether voice/microphone features are allowed for the current user role. */
+  voiceAllowed?: boolean
+  /** Claude Code runs in the pane this Terminal has active. */
+  claudeActive?: boolean
+  /** agy runs in the pane this Terminal has active; Talk toggles its F5 dictation. */
+  agyActive?: boolean
+  /** Codex runs in the pane this Terminal has active; a hidden Claude transcribes for it. */
+  codexActive?: boolean
+  /** Where the talk button renders, in the app header or a Wall tile. */
+  talkSlot?: HTMLElement | null
+  /**
+   * The app microphone, shared across views and Wall tiles. An embedded Terminal opens no
+   * microphone of its own, and shows Talk only with this one.
+   */
+  sharedMic?: MicHandle
+  /** Another tile is dictating: the virtual microphone serves one Claude at a time. */
+  talkLocked?: boolean
+  /** Reports when this Terminal starts and stops holding Claude's talk key. */
+  onTalkHold?: (on: boolean) => void
   onToggleFullscreen?: () => void
   onToggleZen?: () => void
   onRetry?: () => void
@@ -54,22 +99,72 @@ export interface TerminalProps {
   terminalDrafts?: TerminalDraftStore
 }
 
+type MobileKey =
+  | { label: string; content: ReactNode; value: string; wide?: boolean; modifier?: undefined }
+  | { label: string; content: string; modifier: ModifierName; value?: undefined; wide?: undefined }
+
+// Ordered by how often an agent session needs them: what scrolls out of view is rarer.
+const mobileKeys: MobileKey[] = [
+  { label: 'Échap', content: 'Esc', value: terminalKeys.escape, wide: true },
+  { label: 'Ctrl', content: 'Ctrl', modifier: 'ctrl' },
+  { label: 'Flèche haut', content: <ArrowUp size={16} aria-hidden />, value: terminalKeys.up },
+  { label: 'Flèche bas', content: <ArrowDown size={16} aria-hidden />, value: terminalKeys.down },
+  { label: 'Entrée', content: <CornerDownLeft size={16} aria-hidden />, value: terminalKeys.enter },
+  { label: 'Tabulation', content: 'Tab', value: terminalKeys.tab, wide: true },
+  { label: 'Flèche gauche', content: <ArrowLeft size={16} aria-hidden />, value: terminalKeys.left },
+  { label: 'Flèche droite', content: <ArrowRight size={16} aria-hidden />, value: terminalKeys.right },
+  { label: 'Maj+Tabulation', content: '⇧Tab', value: terminalKeys.shiftTab, wide: true },
+  { label: 'Alt', content: 'Alt', modifier: 'alt' },
+]
+
+// F5 as a terminal sends it: agy's /voice key.
+const AGY_DICTATION_KEY = '\x1b[15~'
+
 const terminalStateMessages: Record<TerminalWorkspaceConnectionState, string> = {
-  connecting: 'Connecting to Terminal…',
-  rehydrating: 'Synchronizing Hub state…',
+  connecting: 'Connexion au terminal…',
+  rehydrating: 'Synchronisation du Hub…',
   connected: '',
-  reconnecting: 'Terminal disconnected. Reconnecting…',
-  'hub-offline': 'The Hub connection is unavailable.',
-  'agent-offline': 'The target Agent is offline.',
-  'session-ended': 'This tmux Session is no longer available.',
-  'auth-required': 'Your Hub login has expired.',
-  'reload-required': 'TmuxAtlas was updated. Reload this page to continue.',
+  reconnecting: 'Terminal déconnecté. Reconnexion…',
+  'hub-offline': 'La connexion au Hub est indisponible.',
+  'agent-offline': 'L’agent est hors ligne.',
+  'session-ended': 'Cette session n’est plus disponible.',
+  'auth-required': 'Votre connexion au Hub a expiré.',
+  'reload-required': 'Atlas a été mis à jour. Actualisez la page pour continuer.',
+}
+
+/**
+ * Opens a dictation's microphone. ready is true when audio already flows, so
+ * Talk acts at once, or else a promise of whether it opened.
+ */
+function openMic(mic: MicHandle | null): { lease: MicLease | null; ready: true | Promise<boolean> } {
+  if (!mic) return { lease: null, ready: true }
+  const flowing = mic.state === 'on'
+  const lease = mic.acquire()
+  return { lease, ready: flowing ? true : lease.ready }
 }
 
 export function Terminal({
+  embedded = false,
+  windows = [],
+  windowAttention,
+  onSelectWindow,
+  onSelectPane,
+  onBackToSessions,
+  onHome,
+  onToggleFiles,
+  onSwitchConversation,
+  filesOpen,
+  onPreviousSession,
+  onNextSession,
+  attentionCount,
+  onOpenAlerts,
+  sessionStatus,
   sessionName,
+  ownerName,
   hostId,
   hostName,
+  activeAgent,
+  projectName,
   windowLabel,
   paneLabel,
   toolStatus,
@@ -79,6 +174,15 @@ export function Terminal({
   connectionState,
   fullscreen,
   zenMode,
+  hostLocal,
+  voiceAllowed = true,
+  claudeActive,
+  agyActive,
+  codexActive,
+  talkSlot,
+  sharedMic,
+  talkLocked = false,
+  onTalkHold,
   onToggleFullscreen,
   onToggleZen,
   onRetry,
@@ -90,17 +194,29 @@ export function Terminal({
   if (!inputRef.current) inputRef.current = new MobileTerminalInput()
   const input = inputRef.current
   const targetKey = terminalTargetKey(hostId, sessionName)
-  const targetLabel = `${hostName || hostId}/${sessionName}`
+  // The session terminal always answers the Talk key; on the Wall, the tile touched last does.
+  const talkKeyId = useId()
+  const talkKeyOwner = useTalkKeyOwner()
+  const answersTalkKey = !embedded || talkKeyOwner === talkKeyId
+  const resolveHostLabel = useHostLabel()
+  const hostLabel = resolveHostLabel(hostId, hostName === hostId ? 'Hôte' : hostName || 'Hôte') || 'Hôte'
+  const targetLabel = `${hostLabel}/${sessionName}`
+  const compact = useMediaQuery(COMPACT_LAYOUT_QUERY)
+  const keyboardOpen = useSoftKeyboardOpen()
   const localTerminalDrafts = useTerminalDrafts()
   const { getDraft, setDraft } = terminalDrafts ?? localTerminalDrafts
   const [modifiers, setModifiers] = useState<ModifierState>(input.snapshot())
-  const [toolbarOpen, setToolbarOpen] = useState(true)
+  const [composerOpen, setComposerOpen] = useState(false)
   const [toolbarError, setToolbarError] = useState('')
   const [toolbarFeedback, setToolbarFeedback] = useState('')
   const [searchOpen, setSearchOpen] = useState(false)
   const [contextMenu, setContextMenu] = useState<TerminalMenuPosition | null>(null)
   const [pendingPaste, setPendingPaste] = useState<PendingTerminalPaste | null>(null)
   const [pasteError, setPasteError] = useState('')
+  // Outside the accounts mode the signed-in owner is the administrator; the
+  // server still decides and the panel hides itself when refused.
+  const sudoAdmin = useAccountRole() !== 'user'
+  const trustedHost = useHostTrust(hostId)
   const {
     connect,
     disconnect,
@@ -115,9 +231,18 @@ export function Terminal({
     scrollToBottom,
     adjustFontSize,
     sendInput,
+    sendRawInput,
+    setVoiceHold,
+    claimSize,
+    dictate,
+    dictationText,
+    readScreen,
     sendCommand,
     copySelection,
     pasteClipboard,
+    imagePasteStatus,
+    passwordPrompt,
+    allowPasswordInput,
     commitClipboardPaste,
     selectAll,
     searchState,
@@ -126,13 +251,194 @@ export function Terminal({
     findPrevious,
     clearSearch,
   } = useTerminal(sessionName, hostId, input)
+  // The app's shared stream feeds this server's microphone only. A session of
+  // another host or Unix account streams to that host's agent instead, when it
+  // has voice: its recorders cannot hear this server's audio.
+  const remoteVoiceHost = Boolean(hostId) && !hostLocal
+  const voiceHost = hostLocal || remoteVoiceHost
+  const mic = useMicStream(
+    Boolean(!embedded && voiceAllowed && (remoteVoiceHost || (hostLocal && !sharedMic))),
+    remoteVoiceHost ? hostId : '',
+  )
+  const ownMicToggle = remoteVoiceHost || !sharedMic
+  const talkAgent: TalkAgent | null = claudeActive ? 'claude' : agyActive ? 'agy' : codexActive ? 'codex' : null
+  const talkMic = remoteVoiceHost ? (embedded ? undefined : mic) : (sharedMic ?? (embedded ? undefined : mic))
+  // The browser microphone opens for a dictation only, and closes after it.
+  const latestTalkMic = useRef(talkMic)
+  useEffect(() => {
+    latestTalkMic.current = talkMic
+  }, [talkMic])
+  // The agent a hold started with, so that its release reaches the same agent.
+  const heldAgent = useRef<TalkAgent | null>(null)
+  // A hold waits for the microphone: releasing first means it never presses.
+  const holdAttempt = useRef(0)
+  const holdPressed = useRef(false)
+  const holdMic = useRef<MicLease | null>(null)
+  // A dictation whose microphone failed or dropped ends, as when its target goes.
+  const [micLost, setMicLost] = useState(false)
+  const pressTalk = useCallback(
+    (agent: TalkAgent | null, on: boolean) => {
+      if (agent === 'codex') {
+        // The server holds the hidden Claude's space bar for Codex.
+      } else if (agent === 'agy') {
+        // F5 starts agy's dictation and, while it records, inserts the transcript.
+        // Reading its footer first keeps a stray F5 from starting or stopping one.
+        const status = readAgyVoiceStatus(readScreen())
+        if (on ? status === 'idle' : status === 'recording') {
+          try {
+            sendRawInput(new TextEncoder().encode(AGY_DICTATION_KEY))
+          } catch {
+            /* the Terminal reports the disconnect */
+          }
+        }
+      } else {
+        setVoiceHold(on)
+      }
+    },
+    [readScreen, sendRawInput, setVoiceHold],
+  )
+  const holdSpace = useCallback(
+    (on: boolean) => {
+      const attempt = ++holdAttempt.current
+      if (on) {
+        const agent = talkAgent
+        holdMic.current?.release()
+        const { lease, ready } = openMic(latestTalkMic.current ?? null)
+        holdMic.current = lease
+        const press = (open: boolean) => {
+          if (holdAttempt.current !== attempt) return
+          if (!open) {
+            setMicLost(true)
+            return
+          }
+          heldAgent.current = agent
+          holdPressed.current = true
+          pressTalk(agent, true)
+        }
+        if (ready === true) press(true)
+        else void ready.then(press)
+      } else {
+        if (holdPressed.current) pressTalk(heldAgent.current, false)
+        holdPressed.current = false
+        heldAgent.current = null
+        holdMic.current?.release()
+        holdMic.current = null
+        setMicLost(false)
+      }
+      onTalkHold?.(on)
+      focus()
+    },
+    [focus, onTalkHold, pressTalk, talkAgent],
+  )
+  const showTalk = Boolean(talkMic?.available && voiceHost && voiceAllowed && (embedded || !compact))
 
-  const workspaceConnection = connectionState ?? deriveTerminalWorkspaceConnection({
-    hub: hubConnection ?? 'ready',
-    agentOnline: agentOnline ?? true,
-    sessionAvailable: sessionAvailable ?? true,
-    pty: ptyState,
-  }).state
+  // The relay's hidden Claude hears the same microphone: it opens first.
+  const relayAttempt = useRef(0)
+  const relayMic = useRef<MicLease | null>(null)
+  const relayLive = useRef(false)
+  const dictationRelay = useMemo<DictationRelay>(() => {
+    const takeMic = () => {
+      const lease = relayMic.current
+      relayMic.current = null
+      relayLive.current = false
+      return lease
+    }
+    return {
+      start: () => {
+        const attempt = ++relayAttempt.current
+        takeMic()?.release()
+        const { lease, ready } = openMic(latestTalkMic.current ?? null)
+        relayMic.current = lease
+        const begin = async () => {
+          if (relayAttempt.current !== attempt) throw new Error('Dictée annulée.')
+          try {
+            await dictate('start')
+          } catch (error) {
+            if (relayAttempt.current === attempt) takeMic()?.release()
+            throw error
+          }
+          if (relayAttempt.current === attempt) relayLive.current = true
+        }
+        if (ready === true) return begin()
+        return ready.then(open => {
+          if (open) return begin()
+          if (relayAttempt.current === attempt) takeMic()?.release()
+          throw new Error('Le micro du navigateur ne s’est pas ouvert.')
+        })
+      },
+      stop: async submit => {
+        relayAttempt.current++
+        const lease = takeMic()
+        try {
+          await dictate('stop', submit)
+        } finally {
+          lease?.release()
+        }
+      },
+      cancel: () => {
+        relayAttempt.current++
+        void dictate('cancel').catch(() => {})
+        takeMic()?.release()
+        setMicLost(false)
+      },
+    }
+  }, [dictate])
+
+  // The stream dropping mid-dictation ends the dictation rather than letting
+  // the agent record silence.
+  const talkMicState = talkMic?.state
+  useEffect(() => {
+    if (talkMicState === 'off' && (holdPressed.current || relayLive.current)) setMicLost(true)
+  }, [talkMicState])
+  // Codex has no dictation: the server transcribes with a hidden Claude.
+  const renderTalk = (
+    disabled: boolean,
+    label?: string,
+    livePlacement: 'above-left' | 'above-right' | 'below-right' = 'above-left',
+    hotkey = false,
+  ) =>
+    talkAgent === 'codex' ? (
+      <RelayTalkButton
+        key={targetKey}
+        agentName="Codex"
+        disabled={disabled}
+        relay={dictationRelay}
+        onHold={onTalkHold}
+        targetLabel={label}
+        liveText={dictationText}
+        livePlacement={livePlacement}
+        hotkey={hotkey}
+      />
+    ) : (
+      <TalkButton
+        key={targetKey}
+        agent={talkAgent ?? 'claude'}
+        disabled={disabled}
+        onHold={holdSpace}
+        readScreen={readScreen}
+        onSubmit={submitPrompt}
+        targetLabel={label}
+        hotkey={hotkey}
+      />
+    )
+
+  const submitPrompt = useCallback(() => {
+    try {
+      sendRawInput(new Uint8Array([13]))
+    } catch {
+      /* the Terminal reports the disconnect */
+    }
+    focus()
+  }, [focus, sendRawInput])
+
+  const workspaceConnection =
+    connectionState ??
+    deriveTerminalWorkspaceConnection({
+      hub: hubConnection ?? 'ready',
+      agentOnline: agentOnline ?? true,
+      sessionAvailable: sessionAvailable ?? true,
+      pty: ptyState,
+    }).state
   const canPaste = workspaceConnection === 'connected' && Boolean(navigator.clipboard?.readText)
 
   useEffect(() => input.subscribe(setModifiers), [input])
@@ -140,6 +446,7 @@ export function Terminal({
     input.reset()
     setToolbarError('')
     setToolbarFeedback('')
+    setComposerOpen(false)
     setPendingPaste(null)
     setPasteError('')
     setContextMenu(null)
@@ -149,6 +456,7 @@ export function Terminal({
 
   const cycleModifier = (modifier: ModifierName) => {
     input.cycle(modifier)
+    // A modifier applies to the next typed letter, so it brings the keyboard up.
     focus()
   }
 
@@ -161,9 +469,9 @@ export function Terminal({
     setToolbarError('')
     try {
       await copySelection()
-      setToolbarFeedback('Copied Terminal selection.')
+      setToolbarFeedback('Sélection copiée.')
     } catch (error) {
-      reportError(error, 'The selection could not be copied.')
+      reportError(error, 'Impossible de copier la sélection.')
       throw error
     }
   }, [copySelection, reportError])
@@ -177,10 +485,10 @@ export function Terminal({
         setPendingPaste(confirmation)
         setPasteError('')
       } else {
-        setToolbarFeedback('Pasted into Terminal.')
+        setToolbarFeedback('Texte collé dans le terminal.')
       }
     } catch (error) {
-      reportError(error, 'Clipboard paste failed.')
+      reportError(error, 'Impossible de coller le presse-papiers.')
       throw error
     }
   }, [pasteClipboard, reportError])
@@ -191,10 +499,10 @@ export function Terminal({
     try {
       commitClipboardPaste(pendingPaste)
       setPendingPaste(null)
-      setToolbarFeedback('Pasted multiple lines into Terminal.')
+      setToolbarFeedback('Lignes collées dans le terminal.')
       setToolbarError('')
     } catch (error) {
-      setPasteError(error instanceof Error ? error.message : 'The paste could not be sent.')
+      setPasteError(error instanceof Error ? error.message : 'Impossible d’envoyer le collage.')
     }
   }, [commitClipboardPaste, pendingPaste])
 
@@ -209,10 +517,13 @@ export function Terminal({
     window.requestAnimationFrame(() => focus())
   }, [clearSearch, focus])
 
-  const sendComposerCommand = useCallback((value: string) => {
-    sendCommand(value)
-    setToolbarError('')
-  }, [sendCommand])
+  const sendComposerCommand = useCallback(
+    (value: string) => {
+      sendCommand(value)
+      setToolbarError('')
+    },
+    [sendCommand],
+  )
 
   useEffect(() => {
     if (!onCommandActionsChange) return
@@ -220,49 +531,47 @@ export function Terminal({
       reconnect,
       focus,
       openSearch,
-      copy: async () => { await copy() },
-      paste: async () => { await paste() },
+      copy: async () => {
+        await copy()
+      },
+      paste: async () => {
+        await paste()
+      },
       scrollToBottom,
     }
     onCommandActionsChange(actions)
     return () => onCommandActionsChange(null)
-  }, [
-    copy,
-    focus,
-    onCommandActionsChange,
-    openSearch,
-    paste,
-    reconnect,
-    scrollToBottom,
-    targetKey,
-  ])
+  }, [copy, focus, onCommandActionsChange, openSearch, paste, reconnect, scrollToBottom, targetKey])
 
   useEffect(() => {
     const container = containerRef.current
     if (!container) return
     connect(container)
-    const focusFrame = window.requestAnimationFrame(() => focus())
-    const focusTimer = window.setTimeout(() => focus(), 100)
+    const autoFocus = () => {
+      if (!isEditingOutsideTerminal()) focus()
+    }
+    const focusFrame = embedded ? 0 : window.requestAnimationFrame(autoFocus)
+    const focusTimer = embedded ? 0 : window.setTimeout(autoFocus, 100)
     return () => {
       window.cancelAnimationFrame(focusFrame)
       window.clearTimeout(focusTimer)
       disconnect()
     }
-  }, [connect, disconnect, focus])
+  }, [connect, disconnect, focus, embedded])
 
   useEffect(() => {
-    if (!termConnected || document.hidden) return
+    if (embedded || !termConnected || document.hidden) return
     const timer = window.setTimeout(() => {
       fit()
+      if (isEditingOutsideTerminal()) return
       focus()
-      containerRef.current
-        ?.querySelector<HTMLTextAreaElement>('textarea.xterm-helper-textarea')
-        ?.focus()
+      containerRef.current?.querySelector<HTMLTextAreaElement>('textarea.xterm-helper-textarea')?.focus()
     }, 100)
     return () => window.clearTimeout(timer)
-  }, [fit, focus, termConnected])
+  }, [fit, focus, termConnected, embedded])
 
   useEffect(() => {
+    if (embedded) return
     let timer: number | null = null
     const refocus = () => {
       if (document.hidden || !containerRef.current) return
@@ -270,10 +579,9 @@ export function Terminal({
       timer = window.setTimeout(() => {
         timer = null
         fit()
+        if (isEditingOutsideTerminal()) return
         focus()
-        containerRef.current
-          ?.querySelector<HTMLTextAreaElement>('textarea.xterm-helper-textarea')
-          ?.focus()
+        containerRef.current?.querySelector<HTMLTextAreaElement>('textarea.xterm-helper-textarea')?.focus()
       }, 200)
     }
     document.addEventListener('visibilitychange', refocus)
@@ -283,30 +591,82 @@ export function Terminal({
       window.removeEventListener('focus', refocus)
       if (timer !== null) window.clearTimeout(timer ?? undefined)
     }
-  }, [fit, focus])
+  }, [fit, focus, embedded])
 
   useEffect(() => {
     const container = containerRef.current
     if (!container) return
-    let frame: number | null = null
+    // tmux sizes the windows for the client that typed last: after a phone typed,
+    // a computer would keep its narrow width. Turning to this tab, or touching its
+    // terminal, hands the windows back to this screen.
+    let last = 0
+    const claim = () => {
+      const now = Date.now()
+      if (document.hidden || now - last < 500) return
+      last = now
+      claimSize()
+    }
+    const onVisibility = () => {
+      if (!document.hidden) claim()
+    }
+    container.addEventListener('pointerdown', claim, { passive: true })
+    container.addEventListener('focusin', claim)
+    // A Wall tile claims only when touched: the page coming back would make every tile claim at once.
+    if (!embedded) {
+      window.addEventListener('focus', claim)
+      document.addEventListener('visibilitychange', onVisibility)
+    }
+    return () => {
+      container.removeEventListener('pointerdown', claim)
+      container.removeEventListener('focusin', claim)
+      window.removeEventListener('focus', claim)
+      document.removeEventListener('visibilitychange', onVisibility)
+    }
+  }, [claimSize, embedded])
+
+  // On the Wall, the Talk key follows the tile touched last.
+  useEffect(() => {
+    const container = containerRef.current
+    if (!embedded || !container) return
+    const claim = () => claimTalkKey(talkKeyId)
+    container.addEventListener('pointerdown', claim, { passive: true })
+    container.addEventListener('focusin', claim)
+    return () => {
+      container.removeEventListener('pointerdown', claim)
+      container.removeEventListener('focusin', claim)
+      releaseTalkKey(talkKeyId)
+    }
+  }, [embedded, talkKeyId])
+
+  useEffect(() => {
+    const container = containerRef.current
+    if (!container) return
+    // Fit once the size stops changing. A phone keyboard slides in over many
+    // frames: resizing tmux at each one makes the agent redraw for every
+    // intermediate size while the browser screen still holds the previous one.
+    let timer: number | null = null
     const scheduleFit = () => {
-      if (frame !== null) window.cancelAnimationFrame(frame)
-      frame = window.requestAnimationFrame(() => {
-        frame = null
+      if (timer !== null) window.clearTimeout(timer)
+      timer = window.setTimeout(() => {
+        timer = null
         fit()
-      })
+      }, 120)
     }
     const observer = new ResizeObserver(scheduleFit)
     observer.observe(container)
+    // Font loading and renderer changes can resize the cells without changing
+    // the tile. Refit once those new screen dimensions have been applied.
+    const screen = container.querySelector('.xterm-screen')
+    if (screen) observer.observe(screen)
     window.visualViewport?.addEventListener('resize', scheduleFit)
     window.visualViewport?.addEventListener('scroll', scheduleFit)
     return () => {
       observer.disconnect()
-      if (frame !== null) window.cancelAnimationFrame(frame)
+      if (timer !== null) window.clearTimeout(timer)
       window.visualViewport?.removeEventListener('resize', scheduleFit)
       window.visualViewport?.removeEventListener('scroll', scheduleFit)
     }
-  }, [fit])
+  }, [connect, fit])
 
   useEffect(() => {
     const container = containerRef.current
@@ -324,13 +684,15 @@ export function Terminal({
       const target = container.querySelector('.xterm-screen')
       if (!target) return
       for (let index = 0; index < Math.abs(lines); index++) {
-        target.dispatchEvent(new WheelEvent('wheel', {
-          deltaY: lines > 0 ? lineHeight : -lineHeight,
-          clientX,
-          clientY,
-          bubbles: true,
-          cancelable: true,
-        }))
+        target.dispatchEvent(
+          new WheelEvent('wheel', {
+            deltaY: lines > 0 ? lineHeight : -lineHeight,
+            clientX,
+            clientY,
+            bubbles: true,
+            cancelable: true,
+          }),
+        )
       }
     }
 
@@ -405,10 +767,10 @@ export function Terminal({
   useEffect(() => {
     const timer = window.setTimeout(() => {
       fit()
-      focus()
+      if (!embedded && !isEditingOutsideTerminal()) focus()
     }, 100)
     return () => window.clearTimeout(timer)
-  }, [fit, focus, fullscreen, zenMode])
+  }, [fit, focus, fullscreen, zenMode, embedded])
 
   const showMenuAtButton = (button: HTMLButtonElement) => {
     const rect = button.getBoundingClientRect()
@@ -416,11 +778,25 @@ export function Terminal({
   }
 
   return (
-    <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden p-1">
-      {!zenMode && (
+    <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
+      {!embedded && !zenMode && (
         <TerminalCockpit
-          hostLabel={hostName || hostId}
+          hostLabel={hostLabel}
+          sessionStatus={sessionStatus}
+          onBackToSessions={onBackToSessions}
+          onHome={onHome}
+          onToggleFiles={onToggleFiles}
+          onSwitchConversation={onSwitchConversation}
+          filesOpen={filesOpen}
+          onPreviousSession={onPreviousSession}
+          onNextSession={onNextSession}
+          attentionCount={attentionCount}
+          onOpenAlerts={onOpenAlerts}
           sessionName={sessionName}
+          ownerName={ownerName}
+          hostId={hostId}
+          activeAgent={activeAgent || talkAgent || undefined}
+          projectName={projectName}
           windowLabel={windowLabel}
           paneLabel={paneLabel}
           toolStatus={toolStatus}
@@ -430,25 +806,68 @@ export function Terminal({
           showScrollToBottom={!isAtBottom || hasNewOutput}
           fullscreen={fullscreen}
           zenMode={zenMode}
+          mic={mic.available ? { state: mic.state, error: mic.error } : undefined}
           onSearch={openSearch}
           onCopy={() => void copy().catch(() => {})}
           onPaste={() => void paste().catch(() => {})}
           onFontSize={adjustFontSize}
           onScrollToBottom={scrollToBottom}
+          onSendSnippet={command => {
+            sendInput(`${command}\r`)
+            focus()
+          }}
           onToggleFullscreen={onToggleFullscreen}
           onToggleZen={onToggleZen}
           onMore={showMenuAtButton}
         />
       )}
-      {zenMode && onToggleZen && (
+      {!trustedHost && (
+        <p
+          role="note"
+          data-testid="untrusted-host-banner"
+          className="flex shrink-0 items-center gap-2 border-b border-destructive/40 bg-destructive/10 px-3 py-1 text-xs font-medium text-destructive"
+        >
+          <ShieldAlert size={14} aria-hidden="true" />
+          Hôte non fiable : ne tapez jamais de mot de passe ici
+        </p>
+      )}
+      {!embedded && <SudoPanel hostId={hostId} sessionName={sessionName} enabled={sudoAdmin} />}
+      {showTalk &&
+        talkSlot &&
+        createPortal(
+          renderTalk(
+            !talkAgent || workspaceConnection !== 'connected' || talkLocked || micLost,
+            embedded ? targetLabel : undefined,
+            embedded || !ownMicToggle ? 'below-right' : 'above-left',
+            answersTalkKey,
+          ),
+          talkSlot,
+        )}
+      {!embedded && zenMode && talkMic && talkMic.state !== 'off' && (
+        <span
+          role="status"
+          className="absolute right-24 top-3 z-20 flex min-h-11 items-center rounded border border-destructive bg-card/95 px-3 text-xs text-destructive"
+        >
+          Micro ouvert
+        </span>
+      )}
+      {!embedded && zenMode && onToggleZen && (
         <button
           type="button"
-          aria-label="Exit Terminal Zen Mode"
+          aria-label="Quitter le mode Zen"
           onClick={onToggleZen}
           className="absolute right-3 top-3 z-20 min-h-11 rounded border border-border bg-card/95 px-3 text-xs text-muted-foreground"
         >
-          Exit Zen
+          Quitter Zen
         </button>
+      )}
+      {!embedded && !zenMode && (
+        <WindowTabs
+          windows={windows}
+          windowAttention={windowAttention}
+          onSelectWindow={onSelectWindow}
+          onSelectPane={onSelectPane}
+        />
       )}
       {searchOpen && (
         <TerminalSearchBar
@@ -461,17 +880,18 @@ export function Terminal({
         />
       )}
       <div
-        className="relative min-h-0 w-full flex-1 rounded border border-border bg-card"
-        style={{ boxShadow: 'var(--terminal-chrome-shadow)' }}
+        className="relative min-h-0 w-full flex-1 bg-card"
         onContextMenu={event => {
           event.preventDefault()
           setContextMenu({ x: event.clientX, y: event.clientY })
         }}
       >
+        {/* FitAddon measures this box, so its spacing must use offsets rather than padding. */}
         <div
           ref={containerRef}
           data-terminal-surface
-          className="absolute inset-0.5 overflow-hidden rounded-sm"
+          className="absolute inset-y-0 left-1 right-0 overflow-hidden md:left-2 md:top-1"
+          onClick={embedded ? focus : undefined}
         />
         {workspaceConnection !== 'connected' && (
           <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center rounded bg-background/80">
@@ -484,10 +904,33 @@ export function Terminal({
                   onClick={onRetry || reconnect}
                   className="min-h-9 rounded border border-primary/50 px-3 text-primary"
                 >
-                  Retry
+                  Réessayer
                 </button>
               )}
             </div>
+          </div>
+        )}
+        {passwordPrompt && (
+          <div
+            role="alert"
+            className="absolute inset-x-2 top-2 z-20 flex flex-wrap items-center gap-2 rounded border border-warning bg-card/95 px-3 py-2 text-sm"
+          >
+            <span>
+              Ce terminal attend un mot de passe sans écho : les frappes sont bloquées. Un agent peut imiter une invite
+              sudo ; pour un sudo demandé par l’agent, utilise le panneau Sudo.
+            </span>
+            <button
+              type="button"
+              onClick={allowPasswordInput}
+              className="min-h-9 rounded border border-warning px-3 text-warning"
+            >
+              Taper quand même
+            </button>
+          </div>
+        )}
+        {imagePasteStatus && (
+          <div role="status" className="px-3 py-2 text-sm">
+            {imagePasteStatus}
           </div>
         )}
         {pendingPaste && (
@@ -505,103 +948,97 @@ export function Terminal({
         )}
       </div>
 
-      <div className="shrink-0 pb-[var(--safe-area-inset-bottom)] lg:hidden lg:pointer-coarse:block">
-        <button
-          type="button"
-          className="mt-1 min-h-11 w-full rounded border border-border bg-card text-xs font-mono"
-          aria-expanded={toolbarOpen}
-          aria-controls="mobile-terminal-toolbar"
-          onClick={() => setToolbarOpen(value => !value)}
-        >
-          {toolbarOpen ? 'Hide terminal keys' : 'Show terminal keys'}
-        </button>
-        {toolbarOpen && (
-          <div
-            id="mobile-terminal-toolbar"
-            className="mt-1 flex gap-1 overflow-x-auto overscroll-x-contain"
-            role="toolbar"
-            aria-label="Terminal keys"
-          >
-            {([
-              ['Esc', terminalKeys.escape],
-              ['Tab', terminalKeys.tab],
-              ['←', terminalKeys.left],
-              ['↑', terminalKeys.up],
-              ['↓', terminalKeys.down],
-              ['→', terminalKeys.right],
-            ] as const).map(([label, value]) => (
-              <button
-                key={label}
-                type="button"
-                aria-label={
-                  label === '←' ? 'Left arrow'
-                    : label === '↑' ? 'Up arrow'
-                      : label === '↓' ? 'Down arrow'
-                        : label === '→' ? 'Right arrow'
-                          : label
-                }
-                className="min-h-11 min-w-11 rounded border border-border bg-card font-mono"
-                onClick={() => {
-                  sendInput(value)
-                  focus()
-                }}
-              >
-                {label}
-              </button>
-            ))}
-            {(['ctrl', 'alt'] as const).map(modifier => (
-              <button
-                key={modifier}
-                type="button"
-                aria-label={`${modifier === 'ctrl' ? 'Control' : 'Alt'} modifier: ${modifiers[modifier]}`}
-                aria-pressed={modifiers[modifier] !== 'off'}
-                className="min-h-11 min-w-14 rounded border border-border bg-card font-mono data-[active=true]:border-primary data-[active=true]:text-primary"
-                data-active={modifiers[modifier] !== 'off'}
-                onClick={() => cycleModifier(modifier)}
-              >
-                {modifier === 'ctrl' ? 'Ctrl' : 'Alt'}
-                {modifiers[modifier] === 'locked' ? ' 🔒' : modifiers[modifier] === 'once' ? ' ·' : ''}
-              </button>
-            ))}
-            <button
-              type="button"
-              aria-label="Copy Terminal selection"
-              disabled={!hasSelection}
-              className="min-h-11 min-w-14 rounded border border-border bg-card font-mono disabled:opacity-40"
-              onClick={() => void copy().catch(() => {})}
-            >
-              Copy
-            </button>
-            <button
-              type="button"
-              aria-label="Paste Clipboard into Terminal"
-              disabled={!canPaste}
-              className="min-h-11 min-w-14 rounded border border-border bg-card font-mono disabled:opacity-40"
-              onClick={() => void paste().catch(() => {})}
-            >
-              Paste
-            </button>
-            <button
-              type="button"
-              aria-label="Show software keyboard"
-              className="min-h-11 min-w-14 rounded border border-border bg-card font-mono"
-              onClick={focus}
-            >
-              ⌨︎
-            </button>
-          </div>
-        )}
-        <MobileInputComposer
-          key={targetKey}
-          targetKey={targetKey}
-          targetLabel={targetLabel}
-          initialDraft={getDraft(targetKey)}
-          onDraftChange={setDraft}
-          onSend={sendComposerCommand}
-        />
-        {toolbarError && <p className="px-2 pt-1 text-xs text-destructive" role="alert">{toolbarError}</p>}
-        {toolbarFeedback && <p className="px-2 pt-1 text-xs text-success" role="status">{toolbarFeedback}</p>}
-      </div>
+      {!embedded && compact && (
+        <div className="mobile-terminal-bar shrink-0 border-t border-border bg-card pb-[var(--safe-area-inset-bottom)]">
+          {composerOpen ? (
+            <MobileInputComposer
+              key={targetKey}
+              targetKey={targetKey}
+              targetLabel={targetLabel}
+              initialDraft={getDraft(targetKey)}
+              onDraftChange={setDraft}
+              onSend={sendComposerCommand}
+              expanded
+              onClose={() => {
+                setComposerOpen(false)
+                focus()
+              }}
+            />
+          ) : (
+            <div className="flex h-11 items-center" role="toolbar" aria-label="Touches du terminal">
+              <div className="mobile-terminal-keys scrollbar-none flex min-w-0 flex-1 items-center gap-1 overflow-x-auto px-1.5">
+                {mobileKeys.map(key =>
+                  key.modifier ? (
+                    <button
+                      key={key.label}
+                      type="button"
+                      aria-label={`Modificateur ${key.modifier}`}
+                      aria-pressed={modifiers[key.modifier] !== 'off'}
+                      data-mode={modifiers[key.modifier]}
+                      title={
+                        modifiers[key.modifier] === 'locked'
+                          ? `${key.content} verrouillé : touchez pour relâcher`
+                          : `${key.content} pour la prochaine touche ; deux fois pour verrouiller`
+                      }
+                      className="mobile-key mobile-key--modifier"
+                      onMouseDown={event => event.preventDefault()}
+                      onClick={() => cycleModifier(key.modifier)}
+                    >
+                      {key.content}
+                    </button>
+                  ) : (
+                    <button
+                      key={key.label}
+                      type="button"
+                      aria-label={key.label}
+                      className={key.wide ? 'mobile-key mobile-key--wide' : 'mobile-key'}
+                      onMouseDown={event => event.preventDefault()}
+                      onClick={() => {
+                        sendInput(key.value)
+                        if (keyboardOpen) focus()
+                      }}
+                    >
+                      {key.content}
+                    </button>
+                  ),
+                )}
+              </div>
+              <div className="flex shrink-0 items-center gap-0.5 border-l border-border pl-1 pr-1">
+                <button
+                  type="button"
+                  aria-label={keyboardOpen ? 'Masquer le clavier' : 'Afficher le clavier'}
+                  aria-pressed={keyboardOpen}
+                  title={keyboardOpen ? 'Masquer le clavier' : 'Afficher le clavier'}
+                  className="mobile-bar-action"
+                  onMouseDown={event => event.preventDefault()}
+                  onClick={() => (keyboardOpen ? hideSoftKeyboard() : focus())}
+                >
+                  {keyboardOpen ? <KeyboardOff size={18} aria-hidden /> : <Keyboard size={18} aria-hidden />}
+                </button>
+                <button
+                  type="button"
+                  aria-label="Composer un message"
+                  aria-expanded={composerOpen}
+                  title="Écrire un message complet avant de l’envoyer"
+                  className="mobile-bar-action"
+                  onClick={() => setComposerOpen(true)}
+                >
+                  <MessageSquareText size={18} aria-hidden />
+                </button>
+                {talkMic?.available &&
+                  voiceHost &&
+                  voiceAllowed &&
+                  renderTalk(!talkAgent || workspaceConnection !== 'connected' || micLost, undefined, 'above-right')}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+      {(toolbarError || toolbarFeedback) && (
+        <p className="px-2 text-xs" role={toolbarError ? 'alert' : 'status'}>
+          {toolbarError || toolbarFeedback}
+        </p>
+      )}
 
       {contextMenu && (
         <TerminalContextMenu
@@ -611,6 +1048,9 @@ export function Terminal({
           onCopy={() => void copy().catch(() => {})}
           onPaste={() => void paste().catch(() => {})}
           onFind={openSearch}
+          onFontSize={adjustFontSize}
+          onScrollToBottom={scrollToBottom}
+          showScrollToBottom={!isAtBottom || hasNewOutput}
           onSelectAll={() => {
             selectAll()
             focus()

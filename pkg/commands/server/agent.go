@@ -15,8 +15,10 @@ import (
 	"github.com/LosFurina/tmuxatlas/pkg/peer"
 	agentserver "github.com/LosFurina/tmuxatlas/pkg/server"
 	"github.com/LosFurina/tmuxatlas/pkg/state"
+	"github.com/LosFurina/tmuxatlas/pkg/sudoterm"
 	"github.com/LosFurina/tmuxatlas/pkg/tmux"
 	"github.com/LosFurina/tmuxatlas/pkg/toolevents"
+	"github.com/LosFurina/tmuxatlas/pkg/voice"
 )
 
 func validateHubURL(raw string) error {
@@ -52,37 +54,7 @@ func ExecuteAgent(ctx context.Context, c *cli.Command) error {
 	discovery := tmux.NewDiscovery(client, interval, stateMgr.UpdateSessions)
 	go discovery.Run(ctx)
 
-	reconciler := toolevents.NewReconciler(tracker, func(paneID string) toolevents.PaneState {
-		panes, err := client.ListAllPanes()
-		if err != nil {
-			return toolevents.PaneState{}
-		}
-		for _, pane := range panes {
-			if pane.ID == paneID {
-				return toolevents.PaneState{Exists: true, CurrentCommand: pane.CurrentCommand, PID: pane.PID}
-			}
-		}
-		return toolevents.PaneState{}
-	}, 3*time.Second)
-	go reconciler.Run(ctx)
-
-	detector := toolevents.NewDetector(tracker, func() []toolevents.PaneInfo {
-		panes, err := client.ListAllPanesDetailed()
-		if err != nil {
-			return nil
-		}
-		infos := make([]toolevents.PaneInfo, 0, len(panes))
-		for _, pane := range panes {
-			infos = append(infos, toolevents.PaneInfo{
-				PaneID: pane.ID, Session: pane.Session, Window: pane.Window, PID: pane.PID,
-			})
-		}
-		return infos
-	}, 5*time.Second)
-	go detector.Run(ctx)
-
-	silenceMonitor := toolevents.NewSilenceMonitor(tracker, detector, client)
-	go silenceMonitor.Run(ctx)
+	watcher := toolevents.NewWatcher(tracker, agentPaneLister(client), client.CapturePaneContent, toolevents.DefaultWatchInterval)
 	if !c.Bool("no-control-mode") {
 		controlMode := tmux.NewControlMode(client, stateMgr.UpdateSessions,
 			tmux.WithOnConnect(func() { discovery.SetInterval(30 * time.Second) }),
@@ -91,12 +63,11 @@ func ExecuteAgent(ctx context.Context, c *cli.Command) error {
 				if session := stateMgr.SessionForPane(paneID); session != "" {
 					actTracker.Record(session, dataLen)
 				}
-				silenceMonitor.RecordOutput(paneID)
+				watcher.RecordOutput(paneID)
 			}),
 		)
 		go controlMode.Run(ctx)
 	}
-	go tracker.RunInactivityPromoter(ctx, toolevents.DefaultInactivityTimeout)
 
 	hostname, _ := os.Hostname()
 	nodeIdentity, err := identity.LoadOrCreate(hostname)
@@ -109,16 +80,47 @@ func ExecuteAgent(ctx context.Context, c *cli.Command) error {
 	}
 	peerMgr := peer.NewManager(nodeIdentity, peerStore, stateMgr)
 	go peerMgr.Run()
-	detector.SetHost(peerMgr.LocalID(), peerMgr.LocalName())
-	silenceMonitor.SetHost(peerMgr.LocalID(), peerMgr.LocalName())
+	watcher.SetHost(peerMgr.LocalID(), peerMgr.LocalName())
+	go watcher.Run(ctx)
 
 	peerClient := peer.NewClient(
 		hubURL, nodeIdentity, peerStore, stateMgr, peerMgr, actTracker, tracker, client.TmuxPath(),
 	)
+	if c.Bool("sudo-terminal") {
+		runner, err := sudoterm.NewRunner(sudoterm.DefaultConfig())
+		if err != nil {
+			return err
+		}
+		if _, err := os.Stat(sudoterm.DefaultConfig().Shell); err != nil {
+			return fmt.Errorf("sudo terminal needs %s: %w", sudoterm.DefaultConfig().Shell, err)
+		}
+		auditPath, err := sudoterm.AuditPath()
+		if err != nil {
+			return err
+		}
+		audit, err := sudoterm.NewAudit(auditPath)
+		if err != nil {
+			return fmt.Errorf("sudo audit log: %w", err)
+		}
+		peerClient.EnableSudoTerminal(runner, audit)
+		logrus.WithField("audit", auditPath).Warn("sudo terminal enabled: the hub's administrators may open an interactive shell as this account for approved requests")
+	}
+	// The agent's recorders hear only its own user's audio server, so the
+	// microphone of a browser viewing these sessions is relayed here.
+	if voice.Enabled(os.Getenv("TMUXATLAS_VOICE")) {
+		mic := voice.New(client.TmuxPath())
+		go func() {
+			if err := mic.Setup(ctx); err != nil {
+				logrus.WithError(err).Warn("voice setup failed")
+			}
+			mic.Run(ctx)
+		}()
+		peerClient.SetVoice(mic)
+	}
 	go peerClient.Run(ctx)
 	logrus.WithFields(logrus.Fields{
 		"hub": hubURL, "name": nodeIdentity.Name, "fingerprint": nodeIdentity.Fingerprint(),
 	}).Info("starting headless TmuxAtlas agent")
 
-	return agentserver.RunAgentSocket(ctx, c.String("socket"), tracker, peerMgr)
+	return agentserver.RunAgentSocket(ctx, c.String("socket"), tracker, peerMgr, peerClient.SudoBroker())
 }

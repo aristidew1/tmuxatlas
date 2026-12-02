@@ -1,4 +1,6 @@
-import { useCallback, useEffect, useState } from 'react'
+import { passkeyError } from './useAuth'
+import { useCallback, useState } from 'react'
+import { patch, useData, write } from '../lib/query'
 import { registerPasskey, responseError } from '../lib/webauthn'
 
 export interface PasskeyMetadata {
@@ -8,83 +10,82 @@ export interface PasskeyMetadata {
   last_used_at?: string
 }
 
-export function usePasskeys() {
-  const [passkeys, setPasskeys] = useState<PasskeyMetadata[]>([])
-  const [loading, setLoading] = useState(true)
-  const [pending, setPending] = useState<string | null>(null)
-  const [error, setError] = useState<string | null>(null)
+export const PASSKEYS = ['auth', 'passkeys'] as const
+const NONE: PasskeyMetadata[] = []
 
+async function fetchPasskeys(signal?: AbortSignal): Promise<PasskeyMetadata[]> {
+  const response = await fetch('/api/auth/passkeys', { signal })
+  if (!response.ok) throw new Error(await responseError(response, 'Impossible de charger les passkeys'))
+  const body = await response.json()
+  return body.passkeys || []
+}
+
+/** The passkeys of the account. A rename or a removal shows at once; a refusal puts the list back. */
+export function usePasskeys() {
+  const query = useData<PasskeyMetadata[]>(PASSKEYS, fetchPasskeys)
+  const [pending, setPending] = useState<string | null>(null)
+  const [actionError, setError] = useState<string | null>(null)
+  const refetch = query.refetch
   const refresh = useCallback(async () => {
-    try {
-      const response = await fetch('/api/auth/passkeys')
-      if (!response.ok) throw new Error(await responseError(response, 'Could not load passkeys'))
-      const body = await response.json()
-      setPasskeys(body.passkeys || [])
+    await refetch()
+  }, [refetch])
+
+  const add = useCallback(
+    async (label: string) => {
+      setPending('add')
       setError(null)
+      try {
+        await registerPasskey('', label.trim())
+        await refresh()
+        return true
+      } catch (cause) {
+        setError(passkeyError(cause, 'Impossible d’ajouter la passkey'))
+        return false
+      } finally {
+        setPending(null)
+      }
+    },
+    [refresh],
+  )
+
+  const change = useCallback(async (id: string, apply: (list: PasskeyMetadata[]) => PasskeyMetadata[], init: RequestInit, failure: string) => {
+    setPending(id)
+    setError(null)
+    try {
+      await write({
+        keys: [PASSKEYS],
+        scope: `passkey-${id}`,
+        apply: () => patch<PasskeyMetadata[]>(PASSKEYS, apply),
+        send: async () => {
+          const response = await fetch(`/api/auth/passkeys/${encodeURIComponent(id)}`, init)
+          if (!response.ok) throw new Error(await responseError(response, failure))
+        },
+      })
+      return true
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : 'Could not load passkeys')
+      setError(passkeyError(cause, failure))
+      return false
     } finally {
-      setLoading(false)
+      setPending(null)
     }
   }, [])
 
-  useEffect(() => {
-    refresh()
-  }, [refresh])
+  const rename = useCallback(
+    (id: string, label: string) =>
+      change(
+        id,
+        list => list.map(item => (item.id === id ? { ...item, label } : item)),
+        { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ label }) },
+        'Impossible de renommer la passkey',
+      ),
+    [change],
+  )
 
-  const add = useCallback(async (label: string) => {
-    setPending('add')
-    setError(null)
-    try {
-      await registerPasskey('', label.trim())
-      await refresh()
-      return true
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : 'Could not add passkey')
-      return false
-    } finally {
-      setPending(null)
-    }
-  }, [refresh])
+  const remove = useCallback(
+    (id: string) => change(id, list => list.filter(item => item.id !== id), { method: 'DELETE' }, 'Impossible de supprimer la passkey'),
+    [change],
+  )
 
-  const rename = useCallback(async (id: string, label: string) => {
-    setPending(id)
-    setError(null)
-    try {
-      const response = await fetch(`/api/auth/passkeys/${encodeURIComponent(id)}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ label }),
-      })
-      if (!response.ok) throw new Error(await responseError(response, 'Could not rename passkey'))
-      await refresh()
-      return true
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : 'Could not rename passkey')
-      return false
-    } finally {
-      setPending(null)
-    }
-  }, [refresh])
-
-  const remove = useCallback(async (id: string) => {
-    setPending(id)
-    setError(null)
-    try {
-      const response = await fetch(`/api/auth/passkeys/${encodeURIComponent(id)}`, {
-        method: 'DELETE',
-      })
-      if (!response.ok) throw new Error(await responseError(response, 'Could not delete passkey'))
-      await refresh()
-      return true
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : 'Could not delete passkey')
-      await refresh()
-      return false
-    } finally {
-      setPending(null)
-    }
-  }, [refresh])
-
-  return { passkeys, loading, pending, error, refresh, add, rename, remove }
+  const error = actionError ?? (query.isError ? passkeyError(query.error, 'Impossible de charger les passkeys') : null)
+  return { passkeys: query.data ?? NONE, loading: query.isPending, pending, error, refresh, add, rename, remove }
 }

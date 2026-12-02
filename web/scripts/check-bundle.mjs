@@ -5,9 +5,20 @@ import { join } from 'node:path'
 const assets = '../pkg/server/dist/assets'
 const files = readdirSync(assets).filter(name => /\.(js|css)$/.test(name))
 const limits = {
-  'entry gzip': 130 * 1024,
-  'xterm gzip': 85 * 1024,
-  'total brotli': 175 * 1024,
+  // Obsidian Studio V2 tokens/surfaces and live CLI quotas provider/helpers. TanStack Query
+  // (the shared cache of lib/query.ts) adds about 11 Kio. Marge d’environ 2 %.
+  'entry gzip': 151 * 1024,
+  // WebGL (25 Kio gzip) est chargé à la demande sur desktop ; Unicode 11,
+  // le Mur et À traiter augmentent aussi le budget global. Le panneau Sudo et
+  // la touche du micro ajoutent environ 4 Kio au chunk Terminal. Marge d’environ 3 %.
+  'xterm gzip': 102 * 1024,
+  // L’explorateur de fichiers (éditeur, Markdown, coloration) pèse environ
+  // 42 Kio brotli, la vue Docker (conteneurs, images, volumes) environ 14,
+  // l’onglet Boucles et les comptes CLI du monitoring environ 20, l’onglet
+  // Secrets environ 6, les sauvegardes de bases de données environ 4,5, le
+  // bloc Déploiement des applications environ 4, plus les vues V2 Mission Control,
+  // Smart Switch, Lanceur multi-CLI, Cockpit et StorageDialog.
+  'total brotli': 385 * 1024,
 }
 let entryGzip = 0
 let xtermGzip = 0

@@ -3,6 +3,7 @@ package peer
 import (
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -112,6 +113,26 @@ func TestPTYBridgeFramesInputOutputAndResizeOnBoundStream(t *testing.T) {
 		t.Fatalf("resize=%#v err=%v", resize, err)
 	}
 
+	if err := browserClient.WriteMessage(websocket.TextMessage, []byte(`{"type":"image","data":"AQID","final":true}`)); err != nil {
+		t.Fatal(err)
+	}
+	_, imageData, err := agentClient.ReadMessage()
+	if err != nil {
+		t.Fatal(err)
+	}
+	imageFrame, err := DecodePTYControlFrame(imageData)
+	if err != nil || imageFrame.Type != "image" || imageFrame.Data != "AQID" || !imageFrame.Final {
+		t.Fatalf("image=%#v err=%v", imageFrame, err)
+	}
+	result, _ := EncodePTYControlFrame(PTYControlFrame{Version: PTYFrameVersion, Type: "image-result", Sequence: 1})
+	if err := agentClient.WriteMessage(websocket.TextMessage, result); err != nil {
+		t.Fatal(err)
+	}
+	_, resultData, err := browserClient.ReadMessage()
+	if err != nil || string(resultData) != `{"error":"","type":"image-result"}` {
+		t.Fatalf("result=%s err=%v", resultData, err)
+	}
+
 	output, _ := EncodePTYDataFrame(PTYDataOutput, 1, []byte("only-this-browser"))
 	if err := agentClient.WriteMessage(websocket.BinaryMessage, output); err != nil {
 		t.Fatal(err)
@@ -161,5 +182,141 @@ func TestPTYOwnerRejectsAttachmentAfterPendingDeadline(t *testing.T) {
 	if relay.CompletePending(owner.StreamID, owner.HostID, owner.Generation,
 		owner.AttachToken, owner.Target.Session, nil) {
 		t.Fatal("late attachment was accepted")
+	}
+}
+
+// A remote Terminal sends the same local-only requests as a local one ("use"
+// when touched or focused, "voice-hold", "dictation"). None may end the stream.
+func TestPTYBridgeKeepsStreamOnTerminalOnlyRequests(t *testing.T) {
+	for _, withClaim := range []bool{true, false} {
+		browserClient, browserServer := websocketPair(t)
+		agentClient, agentServer := websocketPair(t)
+		relay := NewPTYRelay()
+		// Without voice, voice-hold is dropped; voice is covered below.
+		capabilities := agentCapabilities(false)
+		if !withClaim {
+			capabilities = nil
+			for _, capability := range agentCapabilities(false) {
+				if capability != CapabilityPTYClaim {
+					capabilities = append(capabilities, capability)
+				}
+			}
+		}
+		connection := newPeerConnection(t.Context(), "host", 4, capabilities, "instance", 1,
+			func(*Message) error { return nil }, nil)
+		owner, err := relay.RegisterPending(connection, SessionTarget{HostID: "host", Session: "target"}, browserServer)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !relay.CompletePending(owner.StreamID, "host", 4, owner.AttachToken, "target", agentServer) {
+			t.Fatal("valid PTY attachment rejected")
+		}
+		go owner.Bridge()
+
+		for _, request := range []string{
+			`{"type":"use"}`,
+			`{"type":"voice-hold","on":true}`,
+			`{"type":"voice-hold","on":false}`,
+			`{"type":"dictation","action":"start","submit":false}`,
+		} {
+			if err := browserClient.WriteMessage(websocket.TextMessage, []byte(request)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		_ = browserClient.SetReadDeadline(time.Now().Add(time.Second))
+		_, reply, err := browserClient.ReadMessage()
+		if err != nil || !strings.Contains(string(reply), `"type":"dictation"`) || !strings.Contains(string(reply), `"error"`) {
+			t.Fatalf("dictation reply=%s err=%v", reply, err)
+		}
+
+		if err := browserClient.WriteMessage(websocket.TextMessage, []byte(`{"type":"resize","cols":100,"rows":30}`)); err != nil {
+			t.Fatal(err)
+		}
+		_ = agentClient.SetReadDeadline(time.Now().Add(time.Second))
+		wantSequence := uint64(1)
+		if withClaim {
+			_, useData, err := agentClient.ReadMessage()
+			if err != nil {
+				t.Fatalf("use not forwarded: %v", err)
+			}
+			use, err := DecodePTYControlFrame(useData)
+			if err != nil || use.Type != "use" || use.Sequence != 1 {
+				t.Fatalf("use=%#v err=%v", use, err)
+			}
+			wantSequence = 2
+		}
+		_, resizeData, err := agentClient.ReadMessage()
+		if err != nil {
+			t.Fatalf("stream ended after terminal-only requests (claim=%v): %v", withClaim, err)
+		}
+		resize, err := DecodePTYControlFrame(resizeData)
+		if err != nil || resize.Type != "resize" || resize.Sequence != wantSequence {
+			t.Fatalf("resize=%#v err=%v", resize, err)
+		}
+		owner.Teardown("test-end")
+	}
+}
+
+func TestPTYBridgeForwardsVoiceHoldOnlyToAgentsWithVoice(t *testing.T) {
+	for _, withVoice := range []bool{true, false} {
+		t.Run("voice="+strconv.FormatBool(withVoice), func(t *testing.T) {
+			browserClient, browserServer := websocketPair(t)
+			agentClient, agentServer := websocketPair(t)
+			relay := NewPTYRelay()
+			connection := newPeerConnection(t.Context(), "host", 2, agentCapabilities(withVoice), "instance", 1,
+				func(*Message) error { return nil }, nil)
+			owner, err := relay.RegisterPending(connection, SessionTarget{HostID: "host", Session: "s"}, browserServer)
+			if err != nil {
+				t.Fatal(err)
+			}
+			relay.CompletePending(owner.StreamID, "host", 2, owner.AttachToken, "s", agentServer)
+			go owner.Bridge()
+
+			if err := browserClient.WriteMessage(websocket.TextMessage, []byte(`{"type":"voice-hold","on":true}`)); err != nil {
+				t.Fatal(err)
+			}
+			// The terminal must stay open either way: a resize still reaches the agent.
+			if err := browserClient.WriteMessage(websocket.TextMessage, []byte(`{"type":"resize","cols":90,"rows":30}`)); err != nil {
+				t.Fatal(err)
+			}
+			agentClient.SetReadDeadline(time.Now().Add(2 * time.Second))
+			_, data, err := agentClient.ReadMessage()
+			if err != nil {
+				t.Fatal(err)
+			}
+			frame, err := DecodePTYControlFrame(data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if withVoice {
+				if frame.Type != "voice-hold" || !frame.On {
+					t.Fatalf("first frame = %#v", frame)
+				}
+				_, data, err = agentClient.ReadMessage()
+				if err != nil {
+					t.Fatal(err)
+				}
+				frame, _ = DecodePTYControlFrame(data)
+			}
+			if frame.Type != "resize" || frame.Cols != 90 {
+				t.Fatalf("resize after voice-hold = %#v", frame)
+			}
+		})
+	}
+}
+
+func TestVoiceHoldControlFrameValidation(t *testing.T) {
+	valid := PTYControlFrame{Version: PTYFrameVersion, Type: "voice-hold", Sequence: 1, On: true}
+	if err := valid.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	for name, frame := range map[string]PTYControlFrame{
+		"data":         {Version: PTYFrameVersion, Type: "voice-hold", Sequence: 1, Data: "x"},
+		"size":         {Version: PTYFrameVersion, Type: "voice-hold", Sequence: 1, Cols: 1, Rows: 1},
+		"on in resize": {Version: PTYFrameVersion, Type: "resize", Sequence: 1, Cols: 1, Rows: 1, On: true},
+	} {
+		if frame.Validate() == nil {
+			t.Errorf("%s: invalid frame accepted", name)
+		}
 	}
 }

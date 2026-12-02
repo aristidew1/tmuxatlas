@@ -1,0 +1,895 @@
+{
+  "domains": [
+    {
+      "id": "securite",
+      "name": "Sécurité",
+      "group": "code",
+      "hint": "Fermer les failles avant qu’un client ne les trouve.",
+      "review": [
+        "La faille est fermée à sa source, pas seulement masquée dans l’interface.",
+        "Un test montre que l’attaque échoue."
+      ],
+      "max_files": 8
+    },
+    {
+      "id": "fiabilite",
+      "name": "Fiabilité et bugs",
+      "group": "code",
+      "hint": "Trouver ce qui casse, et le prouver par un test.",
+      "review": ["Le bug est reproduit par un test qui échouait avant le correctif."],
+      "max_files": 8
+    },
+    {
+      "id": "tests",
+      "name": "Tests",
+      "group": "code",
+      "hint": "Protéger ce qui marche déjà.",
+      "review": [
+        "Chaque test échoue si on casse le comportement qu’il protège.",
+        "Aucun test existant n’est affaibli ni désactivé."
+      ],
+      "max_files": 10
+    },
+    {
+      "id": "performance",
+      "name": "Performance",
+      "group": "code",
+      "hint": "Rendre le produit plus rapide, chiffres à l’appui.",
+      "review": [
+        "Le gain est mesuré : le chiffre avant et le chiffre après sont donnés.",
+        "Le comportement reste le même."
+      ],
+      "max_files": 8
+    },
+    {
+      "id": "code",
+      "name": "Code",
+      "group": "code",
+      "hint": "Garder un code simple à faire évoluer.",
+      "review": ["Le changement reste petit et se comprend seul."],
+      "max_files": 6
+    },
+    {
+      "id": "experience",
+      "name": "Expérience utilisateur",
+      "group": "vendre",
+      "hint": "Ce que vit un client qui découvre le produit.",
+      "rule": "Lis l’interface comme un nouvel utilisateur qui ne connaît pas le produit.",
+      "scale": "Pour cet expert : 5 = empêche de s’inscrire, d’acheter ou d’utiliser la fonction principale ; 4 = fait abandonner une partie des utilisateurs ; 3 = gêne réelle ; 2 = amélioration utile ; 1 = détail.",
+      "review": [
+        "Le changement est décrit du point de vue de l’utilisateur.",
+        "Les textes sont dans la langue du produit, sans jargon."
+      ],
+      "max_files": 8,
+      "auto_start": false
+    },
+    {
+      "id": "marketing",
+      "name": "Marketing",
+      "group": "vendre",
+      "hint": "Faire comprendre le produit et donner envie de l’essayer.",
+      "rule": "N’invente ni chiffre, ni témoignage, ni client, ni promesse que le produit ne tient pas : appuie-toi sur ce que le code fait vraiment.",
+      "scale": "Pour cet expert : 5 = un visiteur ne comprend pas ce que fait le produit ou ne peut pas s’inscrire ; 4 = fait perdre une partie des visiteurs ; 3 = occasion manquée réelle ; 2 = amélioration utile ; 1 = détail.",
+      "review": [
+        "Chaque promesse correspond à une fonction qui existe dans le code.",
+        "Aucun chiffre, témoignage ou nom de client n’est inventé."
+      ],
+      "max_files": 6,
+      "auto_start": false
+    },
+    {
+      "id": "vente",
+      "name": "Vente et paiement",
+      "group": "vendre",
+      "hint": "Qu’un inconnu puisse acheter sans t’écrire.",
+      "rule": "Ne fixe aucun prix et ne change aucun montant : si un prix te semble incohérent, dis-le sans le modifier.",
+      "scale": "Pour cet expert : 5 = on ne peut pas payer, ou on peut obtenir le produit sans payer ; 4 = fait perdre des ventes ; 3 = gêne réelle pour un client ; 2 = amélioration utile ; 1 = détail.",
+      "review": ["Le parcours d’achat a été suivi de bout en bout dans le code, échecs compris."],
+      "human": "Les prix, les comptes de paiement et leurs clés restent à ta main.",
+      "max_files": 8,
+      "auto_start": false
+    },
+    {
+      "id": "lancement",
+      "name": "Mise en ligne",
+      "group": "vendre",
+      "hint": "Savoir si le produit peut sortir, et ce qui manque.",
+      "rule": "Ne déploie rien et ne lance aucune commande sur un serveur : tu prépares, l’utilisateur met en ligne.",
+      "scale": "Pour cet expert : 5 = empêche de mettre en ligne ou de vendre, ou ferait perdre les données d’un client ; 4 = panne ou perte de ventes probable ; 3 = risque réel mais rare ; 2 = amélioration utile ; 1 = détail.",
+      "review": ["Le changement ne suppose aucun réglage que le dépôt ne documente pas."],
+      "max_files": 8,
+      "auto_start": false
+    },
+    {
+      "id": "stores",
+      "name": "Stores mobiles",
+      "group": "vendre",
+      "hint": "Publier sur Google Play et l’App Store sans se faire refuser.",
+      "rule": "Tu ne publies rien et tu n’envoies aucun build : tu prépares, l’utilisateur soumet. N’invoque une règle d’un store qu’en nommant sa source (règle de l’App Review Guidelines, politique de Google Play) ; si tu n’es pas sûr qu’elle s’applique encore, dis-le dans la piste. Ce qui se règle dans la Play Console ou dans App Store Connect se note « hors dépôt : » dans files. Ne rédige aucun texte juridique définitif.",
+      "scale": "Pour cet expert : 5 = refus certain à la revue, retrait de l’app ou envoi impossible ; 4 = refus probable ou avertissement de la console ; 3 = risque réel selon le relecteur du store ; 2 = amélioration utile pour la revue ou la fiche ; 1 = détail.",
+      "review": [
+        "Chaque règle de store invoquée est nommée avec sa source : numéro de règle d’Apple ou page de politique de Google Play.",
+        "Le changement ne retire aucune fonction de l’app sans le dire."
+      ],
+      "human": "Les formulaires des consoles (sécurité des données, App Privacy, classification, déclarations de permissions), l’envoi des builds et les réponses aux relecteurs restent à ta main.",
+      "max_files": 8,
+      "auto_start": false
+    },
+    {
+      "id": "confiance",
+      "name": "Confiance et légal",
+      "group": "vendre",
+      "hint": "Ce qu’il faut pour vendre dans les règles.",
+      "rule": "Tu n’es pas juriste : ne rédige aucun texte juridique définitif. Signale ce qui manque, prépare l’emplacement, et marque « à valider par un juriste » tout texte que tu proposes.",
+      "scale": "Pour cet expert : 5 = obligatoire pour vendre et absent ; 4 = expose à une plainte ou à une amende ; 3 = manque réel ; 2 = amélioration utile ; 1 = détail.",
+      "review": ["Aucun texte juridique n’est présenté comme définitif."],
+      "human": "Un juriste doit valider les textes avant la mise en vente.",
+      "max_files": 6,
+      "auto_start": false
+    },
+    {
+      "id": "support",
+      "name": "Support et documentation",
+      "group": "vendre",
+      "hint": "Qu’un client se débrouille sans toi.",
+      "rule": "N’écris que ce que le code fait vraiment.",
+      "scale": "Pour cet expert : 5 = un client est bloqué sans aucun moyen de s’en sortir ; 4 = question que beaucoup de clients poseront ; 3 = manque réel ; 2 = amélioration utile ; 1 = détail.",
+      "review": ["Chaque commande ou étape documentée a été vérifiée dans le code."],
+      "max_files": 6,
+      "auto_start": false
+    }
+  ],
+  "experts": [
+    {
+      "id": "sec-audit",
+      "skill": "atlas-audit-securite",
+      "domain": "securite",
+      "name": "Audit de sécurité",
+      "short": "Les failles les plus graves du projet, une par une.",
+      "mission": "Chercher et corriger les failles de sécurité les plus graves du projet, une par une.",
+      "scouts": [
+        "entrées de l’utilisateur utilisées sans vérification",
+        "routes ou actions accessibles sans être connecté",
+        "secrets, jetons ou mots de passe écrits dans le code ou les journaux",
+        "droits trop larges sur les fichiers, les commandes ou les données"
+      ],
+      "keywords": ["securite", "faille", "vulnerab", "pirat", "hack", "owasp", "attaque"]
+    },
+    {
+      "id": "sec-connexion",
+      "domain": "securite",
+      "name": "Connexion et sessions",
+      "short": "Mots de passe, sessions, récupération de compte.",
+      "mission": "Rendre la connexion, les sessions et la récupération de compte sûres.",
+      "scouts": [
+        "mots de passe stockés ou comparés de façon faible",
+        "sessions qui n’expirent pas ou qui survivent à la déconnexion",
+        "cookies de session sans les attributs Secure, HttpOnly et SameSite",
+        "aucune limite sur les essais de connexion ou de réinitialisation"
+      ],
+      "keywords": ["connexion", "login", "mot de passe", "session", "authentif", "se connecter", "2fa", "passkey"]
+    },
+    {
+      "id": "sec-acces",
+      "domain": "securite",
+      "name": "Droits d’accès",
+      "short": "Personne ne voit ni ne modifie ce qui appartient à un autre.",
+      "mission": "Vérifier qu’un utilisateur ne peut ni lire ni modifier ce qui appartient à un autre.",
+      "scouts": [
+        "routes qui prennent un identifiant sans vérifier à qui il appartient",
+        "rôles vérifiés dans l’interface mais pas côté serveur",
+        "listes ou recherches qui renvoient les données de tous les comptes",
+        "fichiers téléchargeables par une simple adresse, sans contrôle"
+      ],
+      "keywords": ["droits", "permission", "donnees d'un autre", "autre client", "autre utilisateur", "d'un autre", "role", "cloisonn", "acces aux donnees"]
+    },
+    {
+      "id": "sec-secrets",
+      "domain": "securite",
+      "name": "Secrets et clés",
+      "short": "Aucune clé ni mot de passe dans le code ou les journaux.",
+      "mission": "Sortir du code et des journaux tout secret, clé ou jeton, et vérifier qu’aucun ne peut fuiter.",
+      "scouts": [
+        "clés d’API, mots de passe ou jetons écrits en dur",
+        "secrets écrits dans les journaux ou les messages d’erreur",
+        "fichiers d’environnement suivis par git",
+        "secrets envoyés au navigateur"
+      ],
+      "rule": "N’écris jamais la valeur d’un secret dans ta réponse : donne seulement le fichier et la ligne.",
+      "human": "Une clé déjà publiée doit être révoquée par toi chez le fournisseur : la retirer du code ne suffit pas.",
+      "keywords": ["secret", "cle d'api", "cle api", "token", "jeton", ".env", "en clair", "fuite de cle"]
+    },
+    {
+      "id": "sec-injections",
+      "domain": "securite",
+      "name": "Injections et entrées",
+      "short": "SQL, commandes, chemins de fichiers, HTML non échappé.",
+      "mission": "Empêcher qu’une entrée de l’utilisateur soit exécutée ou interprétée : SQL, commandes, chemins de fichiers, HTML.",
+      "scouts": [
+        "requêtes SQL ou commandes construites par concaténation",
+        "chemins de fichiers pris dans une entrée sans être bornés à un dossier",
+        "HTML ou Markdown de l’utilisateur affiché sans échappement",
+        "actions qui changent des données sans protection contre les requêtes forgées"
+      ],
+      "keywords": ["injection", "sql", "xss", "csrf", "echapp", "traversal", "entree utilisateur", "validation des entrees"]
+    },
+    {
+      "id": "sec-dependances",
+      "domain": "securite",
+      "name": "Dépendances vulnérables",
+      "short": "Mettre à jour ce qui a une faille connue, sans rien casser.",
+      "mission": "Mettre à jour les dépendances qui ont une faille connue, sans casser le projet.",
+      "scouts": [
+        "dépendances signalées par l’outil d’audit du projet (npm audit, govulncheck, pip-audit)",
+        "dépendances abandonnées depuis longtemps",
+        "dépendances déclarées mais jamais utilisées"
+      ],
+      "review": ["Chaque mise à jour est la plus petite qui ferme la faille."],
+      "keywords": ["dependance", "npm audit", "cve", "paquet", "librairie", "bibliotheque", "govulncheck"]
+    },
+    {
+      "id": "bug-chasseur",
+      "domain": "fiabilite",
+      "name": "Chasseur de bugs",
+      "short": "De vrais bugs, chacun avec un test qui le prouve.",
+      "mission": "Trouver et corriger de vrais bugs, chacun avec un test qui le prouve.",
+      "scouts": [
+        "code qui contredit son nom, son commentaire ou la documentation",
+        "conditions inversées et bornes décalées d’un cran",
+        "valeurs vides ou absentes non prévues",
+        "parties très utilisées et jamais testées"
+      ],
+      "keywords": ["bug", "bogue", "plante", "crash", "ne marche pas", "casse", "dysfonctionn"]
+    },
+    {
+      "id": "bug-erreurs",
+      "domain": "fiabilite",
+      "name": "Gestion des erreurs",
+      "short": "Plus d’erreur avalée ni d’opération laissée à moitié.",
+      "mission": "Faire que chaque échec soit vu, expliqué et sans dégât : plus d’erreur ignorée ni d’opération laissée à moitié.",
+      "scouts": [
+        "erreurs ignorées ou avalées en silence",
+        "opérations en plusieurs étapes laissées à moitié faites après un échec",
+        "appels réseau sans délai maximum",
+        "messages d’erreur qui ne disent ni ce qui a échoué ni quoi faire"
+      ],
+      "keywords": ["erreur ignoree", "exception", "timeout", "panic", "gestion des erreurs", "robuste", "fiable"]
+    },
+    {
+      "id": "bug-concurrence",
+      "domain": "fiabilite",
+      "name": "Concurrence",
+      "short": "Accès simultanés, verrous, tâches jamais arrêtées.",
+      "mission": "Trouver et corriger les bugs qui n’arrivent que quand deux choses se passent en même temps.",
+      "scouts": [
+        "données partagées lues et écrites sans verrou",
+        "verrous pris dans des ordres différents",
+        "tâches de fond jamais arrêtées",
+        "actions exécutées deux fois après un double clic ou une nouvelle tentative"
+      ],
+      "keywords": ["concurren", "race", "verrou", "deadlock", "goroutine", "thread", "en meme temps", "doublon", "simultan"]
+    },
+    {
+      "id": "bug-limites",
+      "domain": "fiabilite",
+      "name": "Cas limites",
+      "short": "Vide, énorme, accents, dates et fuseaux horaires.",
+      "mission": "Trouver et corriger ce qui casse aux limites : vide, très grand, caractères spéciaux, dates.",
+      "scouts": [
+        "listes vides, textes vides et valeurs nulles",
+        "très grandes entrées et pagination absente",
+        "accents, emoji et caractères spéciaux",
+        "dates, fuseaux horaires et changements d’heure"
+      ],
+      "keywords": ["cas limite", "fuseau", "unicode", "accent", "tres grand", "valeur vide", "changement d'heure"]
+    },
+    {
+      "id": "bug-fuites",
+      "domain": "fiabilite",
+      "name": "Fuites de ressources",
+      "short": "Mémoire qui grandit, connexions et fichiers jamais fermés.",
+      "mission": "Trouver et corriger ce qui s’accumule avec le temps : mémoire, connexions, fichiers.",
+      "scouts": [
+        "fichiers et connexions ouverts et jamais fermés",
+        "caches et listes qui grandissent sans limite",
+        "minuteurs et abonnements jamais libérés",
+        "fichiers temporaires jamais supprimés"
+      ],
+      "keywords": ["fuite", "memoire", "leak", "connexion ouverte", "ressource", "sature", "redemarrer souvent"]
+    },
+    {
+      "id": "test-manquants",
+      "domain": "tests",
+      "name": "Tests manquants",
+      "short": "Des tests là où il n’y en a pas, en commençant par l’essentiel.",
+      "mission": "Ajouter des tests là où le code n’en a pas, en commençant par les parties les plus utilisées.",
+      "scouts": [
+        "fonctions centrales sans aucun test",
+        "branches d’erreur jamais testées",
+        "bugs déjà corrigés sans test de non-régression"
+      ],
+      "keywords": ["ajouter des tests", "test manquant", "couverture", "coverage", "non-regression", "pas de test", "tester"]
+    },
+    {
+      "id": "test-instables",
+      "domain": "tests",
+      "name": "Tests instables",
+      "short": "Les tests qui échouent une fois sur dix.",
+      "mission": "Rendre fiables les tests qui échouent de temps en temps.",
+      "scouts": [
+        "tests qui dépendent de l’heure, d’un délai ou de l’ordre d’exécution",
+        "tests qui partagent un état entre eux",
+        "tests qui appellent le réseau ou un service réel"
+      ],
+      "review": ["Le test n’est ni désactivé, ni rallongé d’une simple attente."],
+      "allow_test_edits": true,
+      "keywords": ["flaky", "instable", "aleatoire", "de temps en temps", "intermittent", "une fois sur"]
+    },
+    {
+      "id": "test-parcours",
+      "domain": "tests",
+      "name": "Parcours de bout en bout",
+      "short": "Inscription, action principale, paiement : testés comme un client.",
+      "mission": "Protéger les parcours principaux d’un client par des tests de bout en bout.",
+      "scouts": [
+        "inscription et connexion sans test de bout en bout",
+        "action principale du produit sans test de bout en bout",
+        "achat ou changement d’offre sans test de bout en bout"
+      ],
+      "human": "Le projet doit déjà avoir un outil de test de bout en bout (Playwright par exemple).",
+      "keywords": ["e2e", "bout en bout", "playwright", "cypress", "test de parcours"]
+    },
+    {
+      "id": "perf-serveur",
+      "domain": "performance",
+      "name": "Serveur plus rapide",
+      "short": "Temps de réponse, travail refait pour rien, mémoire.",
+      "mission": "Réduire le temps de réponse du serveur, mesures à l’appui.",
+      "scouts": [
+        "même travail refait à chaque requête alors qu’il pourrait être gardé",
+        "boucles qui font un appel par élément",
+        "allocations et copies inutiles dans les chemins les plus appelés"
+      ],
+      "keywords": ["lent", "plus rapide", "performance", "latence", "optimis", "temps de reponse", "cpu"]
+    },
+    {
+      "id": "perf-pages",
+      "domain": "performance",
+      "name": "Pages plus rapides",
+      "short": "Poids des pages, images, affichages inutiles.",
+      "mission": "Faire que les pages s’affichent et réagissent plus vite.",
+      "scouts": [
+        "code chargé d’un bloc alors qu’il ne sert que sur une page",
+        "images lourdes ou sans dimensions",
+        "composants qui se redessinent sans raison",
+        "ressources qui bloquent le premier affichage"
+      ],
+      "keywords": ["chargement", "bundle", "lighthouse", "image lourde", "page lente", "poids", "site lent"]
+    },
+    {
+      "id": "perf-base",
+      "domain": "performance",
+      "name": "Base de données",
+      "short": "Requêtes lentes, index manquants, listes sans pagination.",
+      "mission": "Accélérer les accès à la base de données sans risque pour les données.",
+      "scouts": [
+        "requêtes qui filtrent ou trient sans index",
+        "une requête par ligne au lieu d’une requête groupée",
+        "listes chargées en entier, sans pagination",
+        "transactions gardées ouvertes trop longtemps"
+      ],
+      "rule": "Toute migration que tu proposes doit pouvoir être annulée.",
+      "keywords": ["requete lente", "index", "sql lent", "base de donnees", "n+1", "pagination", "postgres", "mysql"]
+    },
+    {
+      "id": "code-nettoyeur",
+      "domain": "code",
+      "name": "Nettoyeur",
+      "short": "Petites améliorations sûres : un changement simple par tâche.",
+      "mission": "Améliorer la qualité du code par petites touches sûres : un changement simple par tâche.",
+      "scouts": [
+        "code dupliqué qui a déjà divergé",
+        "fonctions trop longues pour être comprises d’un coup",
+        "noms trompeurs et commentaires devenus faux"
+      ],
+      "review": ["Le comportement ne change pas."],
+      "keywords": ["nettoy", "refactor", "qualite du code", "propre", "lisib", "dette", "simplifier"]
+    },
+    {
+      "id": "code-mort",
+      "domain": "code",
+      "name": "Code mort",
+      "short": "Retirer ce qui n’est plus appelé nulle part.",
+      "mission": "Retirer le code, les options et les dépendances qui ne servent plus.",
+      "scouts": [
+        "fonctions et fichiers appelés nulle part",
+        "options et réglages que plus rien ne lit",
+        "dépendances déclarées et jamais importées"
+      ],
+      "review": [
+        "La preuve que rien n’appelle ce code est donnée.",
+        "Le comportement ne change pas."
+      ],
+      "keywords": ["code mort", "inutilise", "dead code", "alleger le code", "plus utilise"]
+    },
+    {
+      "id": "code-batisseur",
+      "domain": "code",
+      "name": "Bâtisseur",
+      "short": "Tu décris une fonctionnalité, un agent propose un plan, puis elle est codée étape par étape.",
+      "mission": "Construire la fonctionnalité demandée en étapes petites et vérifiables.",
+      "mode": "build",
+      "needs_goal": true,
+      "review": ["L’étape fait ce que le plan annonçait, ni plus ni moins."],
+      "keywords": ["ajouter un", "ajoute un", "rajoute", "creer un", "cree un", "construire", "nouvelle fonctionnalite", "feature", "developper", "implement"]
+    },
+    {
+      "id": "ux-premier-usage",
+      "skill": "atlas-premier-usage",
+      "domain": "experience",
+      "name": "Premier usage",
+      "short": "Un nouveau client comprend et réussit sa première action sans aide.",
+      "mission": "Faire qu’un nouvel utilisateur comprenne le produit et réussisse sa première action sans aide.",
+      "scouts": [
+        "écrans vides sans explication ni action proposée",
+        "inscription qui demande trop d’informations trop tôt",
+        "première action utile cachée ou longue à atteindre",
+        "aucun retour visible après une action réussie"
+      ],
+      "keywords": ["onboarding", "premier usage", "premiere fois", "nouvel utilisateur", "decouvr", "prise en main", "comprend pas"]
+    },
+    {
+      "id": "ux-textes",
+      "domain": "experience",
+      "name": "Textes de l’interface",
+      "short": "Des boutons et des messages clairs, courts, sans jargon.",
+      "mission": "Rendre chaque texte de l’interface clair, court et utile.",
+      "scouts": [
+        "jargon technique montré à l’utilisateur",
+        "boutons vagues qui ne disent pas ce qu’ils font",
+        "textes dans plusieurs langues ou sur plusieurs tons",
+        "fautes d’orthographe et de grammaire"
+      ],
+      "keywords": ["texte", "libelle", "wording", "traduction", "faute", "orthograph", "jargon", "formulation"]
+    },
+    {
+      "id": "ux-etats",
+      "domain": "experience",
+      "name": "Attentes et erreurs",
+      "short": "Ce que le client voit quand ça charge, quand c’est vide, quand ça échoue.",
+      "mission": "Soigner ce que l’utilisateur voit quand ça charge, quand il n’y a rien et quand ça échoue.",
+      "scouts": [
+        "chargements sans aucun indicateur",
+        "erreurs sans message clair ni moyen de réessayer",
+        "formulaires qui perdent la saisie après une erreur",
+        "actions destructrices sans confirmation"
+      ],
+      "keywords": ["etat vide", "spinner", "message d'erreur", "reessayer", "confirmation", "ecran blanc", "page blanche"]
+    },
+    {
+      "id": "ux-accessibilite",
+      "domain": "experience",
+      "name": "Accessibilité",
+      "short": "Clavier, contrastes, lecteurs d’écran.",
+      "mission": "Rendre le produit utilisable au clavier, avec un lecteur d’écran et par faible contraste.",
+      "scouts": [
+        "éléments cliquables inaccessibles au clavier ou sans focus visible",
+        "champs et boutons sans nom lisible par un lecteur d’écran",
+        "contrastes trop faibles pour être lus",
+        "images porteuses de sens sans texte de remplacement"
+      ],
+      "review": ["Le parcours modifié fonctionne au clavier seul."],
+      "keywords": ["accessib", "a11y", "clavier", "contraste", "lecteur d'ecran", "wcag", "handicap"]
+    },
+    {
+      "id": "ux-mobile",
+      "domain": "experience",
+      "name": "Mobile",
+      "short": "Le produit sur un téléphone : lisible, tactile, sans débordement.",
+      "mission": "Rendre le produit agréable sur un téléphone.",
+      "scouts": [
+        "écrans qui débordent ou défilent sur le côté",
+        "zones tactiles trop petites ou trop serrées",
+        "champs qui n’ouvrent pas le bon clavier",
+        "éléments cachés par le clavier ou les barres du téléphone"
+      ],
+      "keywords": ["mobile", "telephone", "responsive", "tactile", "petit ecran", "iphone", "android", "smartphone"]
+    },
+    {
+      "id": "mkt-accueil",
+      "domain": "marketing",
+      "name": "Page d’accueil",
+      "short": "En quelques secondes : ce que fait le produit, pour qui, et quoi faire.",
+      "mission": "Faire que la page d’accueil dise en quelques secondes ce que fait le produit, pour qui, et quoi faire ensuite.",
+      "scouts": [
+        "titre qui ne dit pas ce que fait le produit",
+        "aucun bouton d’action clair en haut de page",
+        "fonctions listées sans dire ce qu’elles apportent au client",
+        "objections courantes sans réponse : prix, sécurité, essai"
+      ],
+      "keywords": ["page d'accueil", "landing", "site vitrine", "promesse", "accroche", "marketing", "donner envie", "presenter le produit"]
+    },
+    {
+      "id": "mkt-seo",
+      "domain": "marketing",
+      "name": "Référencement",
+      "short": "Des pages publiques que les moteurs de recherche comprennent.",
+      "mission": "Rendre les pages publiques faciles à trouver et à comprendre pour les moteurs de recherche.",
+      "scouts": [
+        "pages sans titre ni description propres",
+        "ni plan du site ni fichier robots.txt",
+        "titres principaux absents ou en double",
+        "pages publiques qui n’affichent rien sans JavaScript",
+        "liens cassés"
+      ],
+      "keywords": ["seo", "referencement", "google", "sitemap", "moteur de recherche", "meta", "etre trouve"]
+    },
+    {
+      "id": "mkt-partage",
+      "domain": "marketing",
+      "name": "Aperçus de partage",
+      "short": "Un lien partagé qui donne envie : titre, description, image.",
+      "mission": "Faire qu’un lien vers le produit, une fois partagé, donne envie de cliquer.",
+      "scouts": [
+        "balises d’aperçu absentes ou identiques sur toutes les pages",
+        "image de partage absente ou mal dimensionnée",
+        "icône du site et icônes d’application manquantes",
+        "titre d’onglet générique"
+      ],
+      "keywords": ["partage", "open graph", "reseaux sociaux", "apercu", "twitter", "linkedin", "favicon"]
+    },
+    {
+      "id": "mkt-emails",
+      "domain": "marketing",
+      "name": "Emails envoyés",
+      "short": "Bienvenue, confirmations, relances : clairs et dignes de confiance.",
+      "mission": "Rendre les emails envoyés par le produit clairs, utiles et dignes de confiance.",
+      "scouts": [
+        "objets vagues ou techniques",
+        "emails sans nom du produit ni raison de l’envoi",
+        "aucun email de bienvenue après l’inscription",
+        "emails non indispensables sans lien de désinscription"
+      ],
+      "keywords": ["email", "e-mail", "mail", "courriel", "bienvenue", "newsletter", "relance"]
+    },
+    {
+      "id": "mkt-mesure",
+      "domain": "marketing",
+      "name": "Mesure d’audience",
+      "short": "Savoir combien de visiteurs s’inscrivent, et où ils abandonnent.",
+      "mission": "Savoir combien de visiteurs s’inscrivent et où ils abandonnent, en respectant leur vie privée.",
+      "scouts": [
+        "étapes clés jamais mesurées : inscription, première action, paiement",
+        "outil de mesure chargé avant un consentement qu’il exige",
+        "données personnelles envoyées à l’outil de mesure"
+      ],
+      "rule": "N’ajoute aucun service externe que l’objectif ne nomme pas.",
+      "human": "Le choix de l’outil de mesure te revient : nomme-le dans ta description, sinon les agents ne l’installent pas.",
+      "keywords": ["analytics", "mesure d'audience", "statistiques", "conversion", "entonnoir", "tunnel", "visiteurs", "plausible"]
+    },
+    {
+      "id": "vente-paiement",
+      "domain": "vente",
+      "name": "Paiement",
+      "short": "Payer marche de bout en bout, y compris quand ça échoue.",
+      "mission": "Vérifier que payer fonctionne de bout en bout, y compris quand le paiement échoue.",
+      "scouts": [
+        "notifications de paiement acceptées sans vérifier leur signature",
+        "accès donné avant la confirmation du paiement",
+        "paiement refusé ou abandonné sans suite pour le client",
+        "double clic ou nouvelle tentative qui débite deux fois",
+        "clés de test et de production mélangées"
+      ],
+      "keywords": ["paiement", "payer", "stripe", "carte bancaire", "checkout", "webhook", "paypal", "encaiss"]
+    },
+    {
+      "id": "vente-prix",
+      "domain": "vente",
+      "name": "Page de prix",
+      "short": "Ce qu’on a, pour combien, et comment commencer.",
+      "mission": "Rendre l’offre et les prix clairs : ce qu’on a, pour combien, et comment commencer.",
+      "scouts": [
+        "aucune page de prix, ou introuvable depuis l’accueil",
+        "différences floues entre les offres",
+        "limites appliquées par le code et absentes de la page, ou l’inverse",
+        "aucun bouton vers l’inscription ou l’achat",
+        "conditions d’essai et de remboursement absentes"
+      ],
+      "keywords": ["prix", "tarif", "pricing", "offre", "formule", "forfait"]
+    },
+    {
+      "id": "vente-inscription",
+      "domain": "vente",
+      "name": "Inscription et essai",
+      "short": "Moins de frottement entre « intéressé » et « compte qui marche ».",
+      "mission": "Supprimer les frottements entre « je suis intéressé » et « j’ai un compte qui marche ».",
+      "scouts": [
+        "formulaire d’inscription plus long que nécessaire",
+        "confirmation par email qui bloque sans moyen de la renvoyer",
+        "fin d’essai sans message ni chemin vers le paiement",
+        "erreurs d’inscription qui ne disent pas quoi corriger"
+      ],
+      "keywords": ["inscription", "essai gratuit", "trial", "creer un compte", "s'inscrire", "signup", "periode d'essai"]
+    },
+    {
+      "id": "vente-abonnement",
+      "domain": "vente",
+      "name": "Abonnement et factures",
+      "short": "Le client change d’offre, annule et retrouve ses factures seul.",
+      "mission": "Laisser le client gérer seul son abonnement : changer d’offre, annuler, retrouver ses factures.",
+      "scouts": [
+        "aucun moyen d’annuler depuis le produit",
+        "changement d’offre non répercuté sur les droits du compte",
+        "échec de renouvellement sans suite",
+        "factures introuvables ou incomplètes"
+      ],
+      "human": "Les mentions obligatoires d’une facture dépendent de ton pays : fais-les valider par ton comptable.",
+      "keywords": ["abonnement", "facture", "annuler", "resili", "renouvellement", "tva", "changer d'offre"]
+    },
+    {
+      "id": "lancement-pret",
+      "skill": "atlas-pret-a-vendre",
+      "domain": "lancement",
+      "name": "Prêt à vendre ?",
+      "short": "Le bilan de ce qui manque pour vendre, du plus bloquant au moins bloquant. Rien n’est codé sans ton feu vert.",
+      "mission": "Faire le bilan de ce qui manque pour mettre le produit en ligne et le vendre, du plus bloquant au moins bloquant.",
+      "scouts": [
+        "découvrir l’offre : ce qui empêche un inconnu de comprendre ce que fait le produit, pour qui et à quel prix",
+        "payer et s’inscrire : ce qui empêche un inconnu d’acheter ou d’ouvrir son compte",
+        "démarrer et trouver de l’aide : ce qui laisse un nouveau client seul au premier usage ou face à une question",
+        "faire confiance : pages légales, données personnelles, promesses de l’accueil que le produit ne tient pas",
+        "tenir le service une fois vendu : support joignable, sauvegardes documentées et restaurables, pannes suivies"
+      ],
+      "rule": "Ce n’est pas une revue de code : juge le produit avec les yeux d’un acheteur qui ne le connaît pas, et de l’exploitant qui le fait tourner. Un défaut de code n’est une piste que s’il empêche d’acheter ou de démarrer, ou s’il expose de façon certaine les données d’un client. Une piste par manque, même s’il demande l’avis d’un humain : dis-le alors dans le correctif proposé. Ce qui se règle hors de ce dépôt (hébergeur, paiement, outil de support) se note « hors dépôt : » dans files. Ne rédige aucun texte juridique définitif, ne fixe aucun prix et n’invente ni chiffre ni témoignage.",
+      "human": "Ce bilan ne remplace ni un juriste ni ton choix des prix : les pistes qui en dépendent te le disent, et c’est toi qui tranches.",
+      "max_waiting": 12,
+      "keywords": ["pret a vendre", "pret a etre vendu", "commercialis", "mettre en vente", "vendre mon produit", "vendre le produit", "lancer le produit", "vendable", "bilan", "pret pour", "ce qui manque", "mise sur le marche"]
+    },
+    {
+      "id": "lancement-config",
+      "domain": "lancement",
+      "name": "Configuration de production",
+      "short": "Aucun réglage de développement ne part en ligne.",
+      "mission": "Vérifier qu’aucun réglage de développement ne part en production.",
+      "scouts": [
+        "mode débogage, accès ouverts à toutes les origines ou comptes de test actifs par défaut",
+        "variables d’environnement obligatoires jamais vérifiées au démarrage",
+        "adresses locales ou de test écrites en dur",
+        "ni redirection vers HTTPS ni en-têtes de sécurité"
+      ],
+      "keywords": ["production", "en prod", "configuration", "variable d'environnement", "mise en ligne", "https", "cors", "mettre en ligne"]
+    },
+    {
+      "id": "lancement-sauvegardes",
+      "domain": "lancement",
+      "name": "Sauvegardes et reprise",
+      "short": "Aucune donnée de client ne peut être perdue.",
+      "mission": "Vérifier qu’aucune donnée de client ne peut être perdue : sauvegardes, restauration, migrations.",
+      "scouts": [
+        "aucune sauvegarde automatique prévue",
+        "restauration ni documentée ni scriptée",
+        "migrations impossibles à annuler",
+        "suppressions définitives sans délai ni confirmation"
+      ],
+      "human": "Atlas ne teste pas une vraie restauration : fais-en une toi-même avant de vendre.",
+      "keywords": ["sauvegarde", "backup", "restaur", "perte de donnees", "migration", "perdre des donnees"]
+    },
+    {
+      "id": "lancement-surveillance",
+      "domain": "lancement",
+      "name": "Surveillance",
+      "short": "Savoir que le produit est tombé avant que les clients te le disent.",
+      "mission": "Faire qu’une panne se voie tout de suite et se comprenne vite.",
+      "scouts": [
+        "aucune route de santé",
+        "erreurs non journalisées, ou sans contexte pour les comprendre",
+        "données personnelles ou secrets écrits dans les journaux",
+        "aucune alerte quand les erreurs montent"
+      ],
+      "keywords": ["surveillance", "monitoring", "alerte", "journaux", "logs", "sante", "sentry", "panne"]
+    },
+    {
+      "id": "lancement-deploiement",
+      "domain": "lancement",
+      "name": "Déploiement",
+      "short": "Mettre en ligne en une commande, avec un retour arrière.",
+      "mission": "Rendre la mise en ligne reproductible : une commande, une vérification, un retour arrière.",
+      "scouts": [
+        "étapes manuelles que rien ne documente",
+        "aucune intégration continue qui lance les tests",
+        "aucun retour arrière prévu",
+        "versions flottantes qui rendent la construction non reproductible"
+      ],
+      "keywords": ["deploiement", "deployer", "integration continue", "docker", "github actions", "livraison", "release", "rollback"]
+    },
+    {
+      "id": "stores-pret",
+      "domain": "stores",
+      "name": "Prêt pour les stores ?",
+      "short": "Le bilan de ce qui bloque la publication sur Google Play et l’App Store, du refus certain au détail. Rien n’est codé sans ton feu vert.",
+      "mission": "Faire le bilan de ce qui empêche de publier l’app mobile sur Google Play et l’App Store, ou la ferait refuser à la revue, du plus bloquant au moins bloquant.",
+      "scouts": [
+        "envoyer un build : identifiant d’app définitif, numéros de version croissants, signature de publication (clé d’upload Android, équipe Apple), niveau d’API et SDK exigés par chaque store, bundle AAB et non APK",
+        "passer la revue : compte de démonstration pour le relecteur, fonctions inachevées, boutons morts, liens vers des pages vides, mention d’une autre plateforme dans l’app",
+        "le compte : suppression du compte depuis l’app et par une page web, connexion par un service tiers sans Sign in with Apple ou équivalent sur iOS",
+        "données personnelles : politique de confidentialité en ligne et liée dans l’app, ce que l’app et ses SDK collectent vraiment face à ce que la politique et les formulaires des stores déclareront, manifeste de confidentialité iOS",
+        "contenu : signalement des réponses générées par une IA, signalement et blocage du contenu des utilisateurs, classification par âge cohérente avec l’app",
+        "argent : tout ce qui se vend dans l’app passe par le paiement du store, sans lien vers un paiement sur le web"
+      ],
+      "rule": "Ce n’est pas une revue de code : suis le parcours d’un relecteur de Google Play puis d’Apple qui installe l’app pour la première fois. Une piste par manque. Dis dans le titre de chaque piste si elle vaut pour Android, pour iOS ou pour les deux.",
+      "max_waiting": 12,
+      "keywords": [
+        "store",
+        "compliance",
+        "publier l'app",
+        "publier mon app"
+      ]
+    },
+    {
+      "id": "stores-play",
+      "domain": "stores",
+      "name": "Google Play",
+      "short": "Ce que la politique de Google Play refuserait dans l’app Android : niveau d’API, permissions, données, compte, contenu, paiement.",
+      "mission": "Trouver dans l’app Android ce qui ferait refuser ou retirer l’app par Google Play, et le corriger quand ça se règle dans le dépôt.",
+      "scouts": [
+        "niveau d’API ciblé : depuis le 31 août 2026, une nouvelle app ou une mise à jour cible Android 16 (API 36) ; vérifier targetSdk et les changements de comportement qu’il impose",
+        "permissions du manifeste fusionné, dépendances comprises : chacune sert une fonction visible ; permissions à déclaration (USE_EXACT_ALARM réservée aux réveils et agendas, photos par le sélecteur de photos plutôt que READ_MEDIA_IMAGES, localisation en arrière-plan, services au premier plan avec leur type)",
+        "notifications : POST_NOTIFICATIONS demandée au moment utile, canaux nommés, notification en cours promue (Live Update) seulement pour une activité lancée par l’utilisateur et encore en cours",
+        "sécurité des données : tout ce que l’app et ses SDK collectent ou envoient (analytique, plantages, IA, publicité), chiffré en transit, pour remplir le formulaire Sécurité des données sans mentir",
+        "compte : suppression du compte depuis l’app et par une page web publique, sans passer par le support",
+        "contenu généré par une IA : signaler une réponse offensante depuis l’app ; contenu des utilisateurs : signaler et bloquer",
+        "paiement : tout contenu ou service numérique vendu passe par Google Play Billing, sans bouton ni lien vers un paiement externe"
+      ],
+      "review": [
+        "Toute permission ajoutée sert une fonction visible, et la PR dit quelle déclaration de la Play Console elle demandera."
+      ],
+      "keywords": [
+        "google play",
+        "play store",
+        "play console",
+        "data safety",
+        "target sdk",
+        "api cible",
+        "aab"
+      ]
+    },
+    {
+      "id": "stores-apple",
+      "domain": "stores",
+      "name": "App Store",
+      "short": "Ce que la revue d’Apple refuserait dans l’app iOS : build, connexion, compte, confidentialité, autorisations, finition.",
+      "mission": "Trouver dans l’app iOS ce qui la ferait refuser par la revue de l’App Store, d’après les App Review Guidelines, et le corriger quand ça se règle dans le dépôt.",
+      "scouts": [
+        "build : depuis le 28 avril 2026, un envoi est construit avec Xcode 26 et le SDK d’iOS 26 ; numéro de build croissant, identifiants et droits (entitlements) cohérents avec les fonctions utilisées",
+        "connexion (règle 4.8) : une connexion par un service tiers (Google, Facebook…) exige aussi Sign in with Apple ou une connexion équivalente qui limite les données au nom et à l’e-mail et permet de masquer l’e-mail",
+        "compte (règle 5.1.1) : une app qui permet de créer un compte permet aussi de le supprimer depuis l’app",
+        "confidentialité : PrivacyInfo.xcprivacy dans l’app et dans chaque extension, avec les raisons des API à motif obligatoire (UserDefaults, dates de fichiers, espace disque, temps depuis le démarrage) ; SDK tiers avec leur propre manifeste ; ce qui est collecté face aux étiquettes App Privacy",
+        "autorisations (règle 5.1.1) : pour chaque clé NS…UsageDescription, une phrase claire et vraie, et une demande au moment où la fonction sert ; aucun suivi publicitaire sans App Tracking Transparency",
+        "finition (règles 2.1 et 4.2) : ni bouton mort, ni écran vide, ni « bientôt disponible », ni texte de remplissage ; l’app reste propre sans réseau ; un compte de démonstration pour le relecteur",
+        "extensions : widgets et Live Activities qui n’affichent que de l’information utile et à jour, sans publicité ; modes d’arrière-plan déclarés seulement s’ils servent"
+      ],
+      "review": [
+        "Toute clé d’Info.plist ou tout droit ajouté est justifié par une fonction visible de l’app."
+      ],
+      "keywords": [
+        "app store",
+        "testflight",
+        "apple",
+        "ios",
+        "app review",
+        "xcprivacy",
+        "manifeste de confidentialite"
+      ]
+    },
+    {
+      "id": "stores-achats",
+      "domain": "stores",
+      "name": "Achats intégrés",
+      "short": "Ce qui se vend dans l’app mobile selon les règles des deux stores : Play Billing, StoreKit, restauration, résiliation.",
+      "mission": "Vérifier que tout ce qui se vend dans l’app mobile passe par le paiement des stores et respecte leurs règles d’abonnement, côté app comme côté serveur.",
+      "scouts": [
+        "contenu numérique, abonnement, crédits : vendus seulement par Google Play Billing et les achats intégrés d’Apple (règle 3.1.1), sans bouton, lien ni texte qui renvoie vers un paiement sur le web, sauf une exception régionale que l’utilisateur a choisie",
+        "écran d’offre : prix, période, renouvellement automatique et conditions affichés avant l’achat, avec les liens vers les conditions et la confidentialité (règle 3.1.2)",
+        "retrouver ses achats : « Restaurer les achats » sur iOS, et sur Android après une réinstallation ou sur un nouvel appareil",
+        "résilier : un lien vers la gestion des abonnements du store, sans parcours caché",
+        "serveur : achats vérifiés côté serveur (API Google Play Developer, App Store Server API), renouvellements, remboursements et notifications des stores traités ; les droits ne reposent pas sur la seule parole de l’app"
+      ],
+      "review": [
+        "Aucun parcours d’achat ne contourne le paiement du store."
+      ],
+      "human": "Les produits et leurs prix dans les consoles, et le choix d’une exception régionale au paiement du store, restent à ta main.",
+      "keywords": [
+        "achat integre",
+        "achats integre",
+        "in-app",
+        "storekit",
+        "play billing",
+        "restaurer les achats"
+      ]
+    },
+    {
+      "id": "legal-pages",
+      "domain": "confiance",
+      "name": "Pages légales",
+      "short": "Mentions légales, conditions de vente, confidentialité : présentes et reliées.",
+      "mission": "Vérifier que les pages obligatoires existent et sont accessibles : mentions légales, conditions de vente, confidentialité.",
+      "scouts": [
+        "pages absentes, vides ou restées en texte d’exemple",
+        "liens absents du pied de page et du parcours d’achat",
+        "aucune acceptation des conditions au moment de l’achat",
+        "coordonnées de l’éditeur absentes"
+      ],
+      "keywords": ["cgv", "cgu", "mentions legales", "conditions de vente", "conditions generales", "legal", "juridique", "confidentialite"]
+    },
+    {
+      "id": "legal-donnees",
+      "domain": "confiance",
+      "name": "Données personnelles",
+      "short": "RGPD : collecter moins, exporter, supprimer, dire à qui ça part.",
+      "mission": "Vérifier que le produit respecte les droits des personnes sur leurs données.",
+      "scouts": [
+        "données collectées sans utilité pour le produit",
+        "ni export ni suppression de compte possibles",
+        "données personnelles envoyées à des services tiers sans le dire",
+        "données gardées sans limite de durée"
+      ],
+      "keywords": ["rgpd", "gdpr", "donnees personnelles", "vie privee", "suppression de compte", "export des donnees"]
+    },
+    {
+      "id": "legal-cookies",
+      "domain": "confiance",
+      "name": "Cookies et traceurs",
+      "short": "Rien n’est déposé avant le consentement, et refuser est possible.",
+      "mission": "Vérifier qu’aucun traceur n’est déposé avant le consentement, et que refuser est aussi simple qu’accepter.",
+      "scouts": [
+        "traceurs déposés avant le consentement",
+        "bandeau sans vrai bouton de refus",
+        "scripts tiers chargés sans nécessité",
+        "cookies non indispensables sans durée limitée"
+      ],
+      "keywords": ["cookie", "traceur", "consentement", "bandeau", "tracking"]
+    },
+    {
+      "id": "doc-aide",
+      "domain": "support",
+      "name": "Aide et questions fréquentes",
+      "short": "L’aide dont un client a besoin pour se débrouiller seul.",
+      "mission": "Écrire l’aide dont un client a besoin pour se débrouiller seul.",
+      "scouts": [
+        "fonctions sans aucune explication dans le produit",
+        "questions prévisibles sans réponse : compte, paiement, données",
+        "aucun moyen de contacter le support depuis le produit",
+        "messages d’erreur sans piste pour s’en sortir"
+      ],
+      "keywords": ["faq", "page d'aide", "centre d'aide", "support", "documentation utilisateur", "guide", "tutoriel", "mode d'emploi", "contacter"]
+    },
+    {
+      "id": "doc-readme",
+      "domain": "support",
+      "name": "README et installation",
+      "short": "Un inconnu installe et lance le projet sans te demander d’aide.",
+      "mission": "Faire qu’un inconnu installe et lance le projet en suivant le README, sans demander d’aide.",
+      "scouts": [
+        "étapes d’installation manquantes ou fausses",
+        "prérequis jamais listés",
+        "variables d’environnement non documentées",
+        "exemples qui ne marchent plus"
+      ],
+      "keywords": ["readme", "installation", "installer", "demarrage", "documentation du projet"]
+    },
+    {
+      "id": "doc-api",
+      "domain": "support",
+      "name": "Documentation de l’API",
+      "short": "Chaque route décrite, avec un exemple qui marche.",
+      "mission": "Documenter l’API pour qu’un développeur l’utilise sans lire le code.",
+      "scouts": [
+        "routes sans documentation",
+        "exemples qui ne correspondent plus au code",
+        "erreurs possibles jamais décrites",
+        "authentification non expliquée"
+      ],
+      "keywords": ["documentation api", "documentation de l'api", "swagger", "openapi", "endpoint", "doc api"]
+    }
+  ]
+}

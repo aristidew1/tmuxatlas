@@ -97,7 +97,7 @@ func (relay *PTYRelay) CompletePending(streamID, hostID string, generation uint6
 	relay.mu.Lock()
 	owner := relay.pending[streamID]
 	if owner == nil || owner.HostID != hostID || owner.Generation != generation ||
-		owner.AttachToken != token || owner.Target.Session != session {
+		!tokenEqual(owner.AttachToken, token) || owner.Target.Session != session {
 		relay.mu.Unlock()
 		return false
 	}
@@ -183,6 +183,12 @@ func (owner *PTYOwner) Bridge() {
 		return
 	}
 	browserWS := owner.BrowserWS
+	var browserWriteMu sync.Mutex
+	browserWrite := func(kind int, data []byte) error {
+		browserWriteMu.Lock()
+		defer browserWriteMu.Unlock()
+		return browserWS.WriteMessage(kind, data)
+	}
 	browserWS.SetReadLimit(maxPTYFrameData)
 	peerWS.SetReadLimit(maxPTYFrameData + ptyDataHeaderSize)
 
@@ -210,13 +216,26 @@ func (owner *PTYOwner) Bridge() {
 				if duplicate {
 					continue
 				}
-				if err := browserWS.WriteMessage(websocket.BinaryMessage, frame.Payload); err != nil {
+				if err := browserWrite(websocket.BinaryMessage, frame.Payload); err != nil {
 					return
 				}
 			case websocket.TextMessage:
 				frame, err := DecodePTYControlFrame(data)
 				if err != nil {
 					return
+				}
+				if frame.Type == "image-result" {
+					result, _ := json.Marshal(map[string]string{"type": "image-result", "error": frame.Reason})
+					if err := browserWrite(websocket.TextMessage, result); err != nil {
+						return
+					}
+				}
+				if frame.Type == "echo" {
+					// The terminal reads input without echo: a password prompt.
+					result, _ := json.Marshal(map[string]any{"type": "echo", "on": frame.Reason == "on"})
+					if err := browserWrite(websocket.TextMessage, result); err != nil {
+						return
+					}
 				}
 				if frame.Type == "close" || frame.Type == "error" {
 					return
@@ -230,6 +249,7 @@ func (owner *PTYOwner) Bridge() {
 		defer owner.wg.Done()
 		defer func() { done <- struct{}{} }()
 		var dataSequence, controlSequence uint64
+		unsupportedImage := false
 		for {
 			messageType, data, err := browserWS.ReadMessage()
 			if err != nil {
@@ -244,18 +264,75 @@ func (owner *PTYOwner) Bridge() {
 				}
 			case websocket.TextMessage:
 				var browserResize struct {
-					Type string `json:"type"`
-					Cols uint16 `json:"cols"`
-					Rows uint16 `json:"rows"`
+					Type   string `json:"type"`
+					Cols   uint16 `json:"cols"`
+					Rows   uint16 `json:"rows"`
+					Data   string `json:"data"`
+					Final  bool   `json:"final"`
+					On     bool   `json:"on"`
+					Action string `json:"action"`
+					Submit bool   `json:"submit"`
 				}
-				if err := jsonUnmarshalStrict(data, &browserResize); err != nil ||
-					browserResize.Type != "resize" || browserResize.Cols == 0 || browserResize.Rows == 0 {
+				if err := jsonUnmarshalStrict(data, &browserResize); err != nil {
+					return
+				}
+				// Local-only Terminal requests must not end a remote stream.
+				switch browserResize.Type {
+				case "use":
+					if !owner.connection.Supports(CapabilityPTYClaim) {
+						continue
+					}
+					controlSequence++
+					frame, err := EncodePTYControlFrame(PTYControlFrame{
+						Version: PTYFrameVersion, Type: "use", Sequence: controlSequence,
+					})
+					if err != nil || peerWS.WriteMessage(websocket.TextMessage, frame) != nil {
+						return
+					}
+					continue
+				case "voice-hold":
+					// An agent without a virtual microphone cannot dictate: ignore
+					// the hold rather than closing the terminal.
+					if !owner.connection.Supports(CapabilityVoice) {
+						continue
+					}
+					controlSequence++
+					frame, err := EncodePTYControlFrame(PTYControlFrame{
+						Version: PTYFrameVersion, Type: "voice-hold", Sequence: controlSequence, On: browserResize.On,
+					})
+					if err != nil || peerWS.WriteMessage(websocket.TextMessage, frame) != nil {
+						return
+					}
+					continue
+				case "dictation":
+					if browserResize.Action == "start" || browserResize.Action == "stop" {
+						result, _ := json.Marshal(map[string]string{
+							"type": "dictation", "action": browserResize.Action,
+							"error": "La dictée n’est pas disponible sur une session distante.",
+						})
+						if browserWrite(websocket.TextMessage, result) != nil {
+							return
+						}
+					}
+					continue
+				}
+				if browserResize.Type == "image" && !owner.connection.Supports(CapabilityClipboardImage) {
+					if !unsupportedImage {
+						result, _ := json.Marshal(map[string]string{"type": "image-result", "error": "The remote Atlas agent must be updated to support image paste."})
+						if browserWrite(websocket.TextMessage, result) != nil {
+							return
+						}
+					}
+					unsupportedImage = !browserResize.Final
+					continue
+				}
+				if browserResize.Type != "image" && (browserResize.Type != "resize" || browserResize.Cols == 0 || browserResize.Rows == 0) {
 					return
 				}
 				controlSequence++
 				frame, err := EncodePTYControlFrame(PTYControlFrame{
-					Version: PTYFrameVersion, Type: "resize", Sequence: controlSequence,
-					Cols: browserResize.Cols, Rows: browserResize.Rows,
+					Version: PTYFrameVersion, Type: browserResize.Type, Sequence: controlSequence,
+					Cols: browserResize.Cols, Rows: browserResize.Rows, Data: browserResize.Data, Final: browserResize.Final,
 				})
 				if err != nil || peerWS.WriteMessage(websocket.TextMessage, frame) != nil {
 					return

@@ -24,6 +24,18 @@ const hosts: Host[] = [
 ]
 
 describe('Workspace view model', () => {
+  it('keeps sessions ordered by creation time when activity and status change', () => {
+    const older = { ...session('host-a', 'older'), created: '2026-01-01T00:00:00Z' }
+    const newer = { ...session('host-a', 'newer'), created: '2026-01-02T00:00:00Z' }
+    const first = buildWorkspaceViewModel([newer, older], [], new Map(), hosts)
+    const updated = buildWorkspaceViewModel([
+      { ...newer, attached: true, last_activity: '2026-01-05T00:00:00Z' },
+      { ...older, last_activity: '2026-01-04T00:00:00Z' },
+    ], [{ host: 'host-a', session: 'newer', tool: 'codex', status: 'error', window: 0, timestamp: '2026-01-06T00:00:00Z' }], new Map(), hosts)
+    expect(first.sessions.map(value => value.name)).toEqual(['newer', 'older'])
+    expect(updated.hosts[0].sessions.map(value => value.name)).toEqual(['newer', 'older'])
+  })
+
   it('keeps same-name Hosts and Sessions as separate canonical targets', () => {
     const model = buildWorkspaceViewModel([session('host-a'), session('host-b')], [], new Map(), hosts)
     expect(model.hosts).toHaveLength(2)
@@ -43,11 +55,71 @@ describe('Workspace view model', () => {
     expect(model.hosts[0]).toMatchObject({ status: 'error', attentionCount: 2, sessionCount: 2 })
   })
 
+  it('follows the agent rather than the process running in its pane', () => {
+    const status = (eventStatus?: ToolEvent['status']) =>
+      buildWorkspaceViewModel(
+        [session('host-a', 'work', true, 'claude')],
+        eventStatus ? [{ host: 'host-a', session: 'work', tool: 'claude', status: eventStatus, window: 0, timestamp: '2026-01-03T00:00:00Z' }] : [],
+        new Map(),
+        hosts,
+      ).sessions[0].status
+    expect(status('active')).toBe('running')
+    expect(status('waiting')).toBe('waiting')
+    expect(status('completed')).toBe('done')
+    expect(status('idle')).toBe('idle')
+    expect(status()).toBe('running')
+  })
+
   it('filters by stable status and searchable Host, Session, Window or Agent terms', () => {
     const events: ToolEvent[] = [{ host: 'host-a', session: 'work', tool: 'codex', status: 'waiting', window: 0, timestamp: '2026-01-03T00:00:00Z' }]
     const model = buildWorkspaceViewModel([session('host-a'), session('host-b', 'other', false)], events, new Map(), hosts)
     expect(filterWorkspaceSessions(model.sessions, 'codex', 'all').map(value => value.key)).toEqual(['host-a/work'])
     expect(filterWorkspaceSessions(model.sessions, '', 'offline').map(value => value.key)).toEqual(['host-b/other'])
     expect(filterWorkspaceSessions(model.sessions, 'host-b', 'all').map(value => value.key)).toEqual(['host-b/other'])
+  })
+
+  it('shows the active window agent after Switch and falls back when active window is a plain shell', () => {
+    const switched: Session = {
+      ...session('host-a', 'improve_atlas'),
+      windows: [
+        {
+          id: 'w0', session_id: 's', name: 'codex', index: 0, active: false, layout: '',
+          panes: [{ id: '%17', window_id: 'w0', session_id: 's', index: 0, active: true, width: 80, height: 24, current_command: 'codex', pid: 10, agent: 'codex' }],
+        },
+        {
+          id: 'w1', session_id: 's', name: 'agy · reprise', index: 1, active: true, layout: '',
+          panes: [{ id: '%22', window_id: 'w1', session_id: 's', index: 0, active: true, width: 80, height: 24, current_command: 'sh', pid: 20, agent: 'agy' }],
+        },
+      ],
+    }
+    const events: ToolEvent[] = [
+      { host: 'host-a', session: 'improve_atlas', tool: 'codex', status: 'completed', window: 0, pane: '%17', timestamp: '2026-01-03T00:00:00Z' },
+    ]
+
+    const onAgy = buildWorkspaceViewModel([switched], events, new Map(), hosts)
+    expect(onAgy.byTarget.get('host-a/improve_atlas')?.agents).toEqual(['agy'])
+    expect(filterWorkspaceSessions(onAgy.sessions, 'codex', 'all')).toHaveLength(1)
+
+    const backOnCodex = buildWorkspaceViewModel([
+      {
+        ...switched,
+        windows: [
+          { ...switched.windows[0], active: true },
+          { ...switched.windows[1], active: false },
+        ],
+      },
+    ], events, new Map(), hosts)
+    expect(backOnCodex.byTarget.get('host-a/improve_atlas')?.agents).toEqual(['codex'])
+
+    const plainShellActive = buildWorkspaceViewModel([
+      {
+        ...switched,
+        windows: [
+          { ...switched.windows[0], active: false, panes: [{ ...switched.windows[0].panes[0], current_command: 'claude', agent: 'claude' }] },
+          { id: 'w2', session_id: 's', name: 'zsh', index: 2, active: true, layout: '', panes: [{ id: '%30', window_id: 'w2', session_id: 's', index: 0, active: true, width: 80, height: 24, current_command: 'zsh', pid: 30 }] },
+        ],
+      },
+    ], [], new Map(), hosts)
+    expect(plainShellActive.byTarget.get('host-a/improve_atlas')?.agents).toEqual(['claude'])
   })
 })

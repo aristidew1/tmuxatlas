@@ -10,8 +10,9 @@ import {
 } from 'react'
 import type { ActivitySnapshot } from '../hooks/useActivity'
 import type { Host } from '../hooks/useHosts'
-import type { Session } from '../hooks/useSessions'
+import type { FreeSession, Session } from '../hooks/useSessions'
 import type { ToolEvent } from '../hooks/useToolEvents'
+import { applyLiveEnvelope, setLiveConnection } from '../lib/live'
 import { StateConnectionController } from './connection'
 import {
   applicationStateReducer,
@@ -19,12 +20,19 @@ import {
   type ApplicationStateAction,
   type ApplicationState,
 } from './reducer'
-import { selectActivity, selectHosts, selectSessions, selectToolEvents } from './selectors'
+import {
+  selectActivity,
+  selectFreeSessions,
+  selectHosts,
+  selectSessions,
+  selectToolEvents,
+} from './selectors'
 import type { StateEnvelope } from './types'
 
 interface ApplicationStateContextValue {
   state: ApplicationState
   sessions: Session[]
+  freeSessions: FreeSession[]
   hosts: Host[]
   toolEvents: ToolEvent[]
   activity: Map<string, ActivitySnapshot>
@@ -45,9 +53,11 @@ export function ApplicationStateProvider({ children }: PropsWithChildren) {
   useEffect(() => {
     const controller = new StateConnectionController({
       onStatus: (connection) => {
+        setLiveConnection(connection)
         dispatchSynchronized({ type: 'connection', state: connection })
       },
       onEnvelope: (envelope: StateEnvelope) => {
+        applyLiveEnvelope(envelope)
         if (envelope.type === 'snapshot') {
           dispatchSynchronized({ type: 'snapshot', envelope })
           return
@@ -74,17 +84,28 @@ export function ApplicationStateProvider({ children }: PropsWithChildren) {
     return () => {
       controllerRef.current = null
       controller.dispose()
+      setLiveConnection('closed')
     }
   }, [dispatchSynchronized])
 
   const sessions = useMemo(() => selectSessions(state), [state])
+  const freeSessions = useMemo(() => selectFreeSessions(state), [state])
   const hosts = useMemo(() => selectHosts(state, sessions), [state, sessions])
   const toolEvents = useMemo(() => selectToolEvents(state), [state])
   const activity = useMemo(() => selectActivity(state), [state])
   const rehydrate = useCallback(() => controllerRef.current?.rehydrate(), [])
-  const value = useMemo(() => ({
-    state, sessions, hosts, toolEvents, activity, rehydrate,
-  }), [state, sessions, hosts, toolEvents, activity, rehydrate])
+  const value = useMemo(
+    () => ({
+      state,
+      sessions,
+      freeSessions,
+      hosts,
+      toolEvents,
+      activity,
+      rehydrate,
+    }),
+    [state, sessions, freeSessions, hosts, toolEvents, activity, rehydrate],
+  )
 
   return (
     <ApplicationStateContext.Provider value={value}>

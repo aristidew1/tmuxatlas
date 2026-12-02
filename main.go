@@ -8,11 +8,13 @@ import (
 	"github.com/sirupsen/logrus"
 	"github.com/urfave/cli/v3"
 
+	"github.com/LosFurina/tmuxatlas/pkg/aiaccounts"
 	"github.com/LosFurina/tmuxatlas/pkg/common"
 	"github.com/LosFurina/tmuxatlas/pkg/paths"
 
 	_ "github.com/LosFurina/tmuxatlas/pkg/commands/agent"
 	_ "github.com/LosFurina/tmuxatlas/pkg/commands/agent-setup"
+	_ "github.com/LosFurina/tmuxatlas/pkg/commands/ai"
 	_ "github.com/LosFurina/tmuxatlas/pkg/commands/bootstrap"
 	_ "github.com/LosFurina/tmuxatlas/pkg/commands/doctor"
 	_ "github.com/LosFurina/tmuxatlas/pkg/commands/healthcheck"
@@ -20,11 +22,20 @@ import (
 	_ "github.com/LosFurina/tmuxatlas/pkg/commands/notify"
 	_ "github.com/LosFurina/tmuxatlas/pkg/commands/pair"
 	_ "github.com/LosFurina/tmuxatlas/pkg/commands/peers"
+	_ "github.com/LosFurina/tmuxatlas/pkg/commands/secrets"
 	_ "github.com/LosFurina/tmuxatlas/pkg/commands/server"
+	_ "github.com/LosFurina/tmuxatlas/pkg/commands/sudo"
 	_ "github.com/LosFurina/tmuxatlas/pkg/commands/update"
+	_ "github.com/LosFurina/tmuxatlas/pkg/commands/users"
 )
 
 func main() {
+	// Called as claude, codex, agy (account shims) or ai: the launcher runs
+	// before anything else, without logging or loading the server settings.
+	if code, ok := aiaccounts.DispatchArgv0(os.Args); ok {
+		os.Exit(code)
+	}
+
 	var exitCode int
 
 	func() {

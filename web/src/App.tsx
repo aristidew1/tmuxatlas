@@ -1,14 +1,17 @@
 import { lazy, Suspense, useState, useEffect, useCallback, useMemo, useRef } from 'react'
+import { flushSync } from 'react-dom'
+import { SessionPanelTabs, type SessionPanel } from './components/SessionPanelTabs'
+import { MobileNav } from './components/MobileNav'
+import { useAttentionBadge } from './hooks/useAttentionBadge'
+import { selectWindow, selectPane, type ConversationTarget, type NewSessionAgent } from './lib/sessionApi'
+import { RuntimeAPIError } from './lib/runtimeApi'
 import { Sidebar } from './components/Sidebar'
 import { TopBar } from './components/TopBar'
-import { StatusBar } from './components/StatusBar'
+import { AppRail } from './components/AppRail'
+import { useMicStream } from './hooks/useMicStream'
 import { Login } from './components/Login'
 import { StateConnectionNotice } from './components/StateConnectionNotice'
-import {
-  AuthLoadingState,
-  EmptyWorkspaceState,
-  WorkspaceLoadingState,
-} from './components/PageStates'
+import { AuthLoadingState, EmptyWorkspaceState, WorkspaceLoadingState } from './components/PageStates'
 import type { TerminalCommandActions } from './components/Terminal'
 import { useTerminalDrafts } from './hooks/useTerminalDrafts'
 import { type Session, sessionKey, parseSessionKey } from './hooks/useSessions'
@@ -18,26 +21,108 @@ import { usePushNotifications } from './hooks/usePushNotifications'
 import { usePWAInstall, type PWAInstallState } from './hooks/usePWAInstall'
 import { usePreferencesProvider, usePreferences, PreferencesContext } from './hooks/usePreferences'
 import { useVisualViewportVariables } from './hooks/useVisualViewport'
-import { useAuth } from './hooks/useAuth'
+import { useAuth, type AccountRole, type AuthMode } from './hooks/useAuth'
+import { fetchAccountDirectory, resolveOwnerName, type AccountDirectoryEntry } from './lib/accountsApi'
 import { applyTheme } from './theme'
 import { getBrandStorage, setBrandStorage } from './lib/brandStorage'
+import { AccountRoleContext } from './lib/accountContext'
+import { AgentSummaryProvider } from './components/agents/agentSummary'
+import { isEditingOutsideTerminal } from './lib/focusGuard'
 import { postRuntimeMutation } from './lib/runtimeApi'
 import { ApplicationStateProvider, useApplicationState } from './state/provider'
-import { createCommandRegistry, dispatchCommandShortcut, type CommandHandler, type CommandId, type CommandScope } from './commands/registry'
-import { buildWorkspaceViewModel } from './workspace/model'
+import { CLIQuotasProvider } from './hooks/useCLIQuotas'
+import {
+  createCommandRegistry,
+  dispatchCommandShortcut,
+  type CommandHandler,
+  type CommandId,
+  type CommandScope,
+} from './commands/registry'
+import { buildWorkspaceViewModel, toolEventStatusLabel } from './workspace/model'
+import { talkAgentOf } from './lib/talkAgent'
 import { useWorkspacePreferences } from './workspace/preferences'
 
-type View = 'overview' | 'session' | 'settings' | 'setup'
+function errorMessage(err: unknown): string {
+  if (err instanceof RuntimeAPIError)
+    return (
+      (
+        {
+          'invalid-target': 'La session cible est invalide.',
+          'not-found': 'La session n’existe plus.',
+          'peer-offline': 'L’hôte est hors ligne.',
+          'peer-revoked': 'L’accès à l’hôte a été révoqué.',
+          'protocol-incompatible': 'L’hôte doit être mis à jour.',
+          'capability-unsupported': 'Cette action n’est pas prise en charge par l’hôte.',
+          'queue-full': 'L’hôte est occupé. Réessayez bientôt.',
+          timeout: 'L’hôte n’a pas répondu à temps.',
+          'execution-unknown': 'Résultat inconnu. Vérifiez la session avant de réessayer.',
+          'request-conflict': 'Cette demande entre en conflit avec une action précédente.',
+          'resource-exhausted': 'L’hôte ne peut pas conserver un autre résultat.',
+          'already-owned': 'Cette session vient d’être attribuée à un autre compte.',
+          'not-owner': 'Vous n’êtes plus propriétaire de cette session.',
+        } as Record<string, string>
+      )[err.code] || 'L’action sur la session a échoué.'
+    )
+  return 'L’action sur la session a échoué.'
+}
 
+type View =
+  | 'overview'
+  | 'session'
+  | 'settings'
+  | 'setup'
+  | 'monitoring'
+  | 'wall'
+  | 'admin'
+  | 'files'
+  | 'ops'
+  | 'loops'
+  | 'agents'
+  | 'secrets'
+
+const AdminPage = lazy(() => import('./components/AdminPage').then(module => ({ default: module.AdminPage })))
+const MonitoringPage = lazy(() =>
+  import('./components/monitoring/MonitoringPage').then(module => ({ default: module.MonitoringPage })),
+)
+const FilesPage = lazy(() => import('./components/files/FilesPage').then(module => ({ default: module.FilesPage })))
+const LoopsPage = lazy(() =>
+  import('./components/autoloop/LoopsHome').then(module => ({ default: module.LoopsHome })),
+)
+const AgentsPage = lazy(() =>
+  import('./components/agents/AgentsPage').then(module => ({ default: module.AgentsPage })),
+)
+const SecretsPage = lazy(() =>
+  import('./components/secrets/SecretsPage').then(module => ({ default: module.SecretsPage })),
+)
+const SessionFiles = lazy(() =>
+  import('./components/files/SessionFiles').then(module => ({ default: module.SessionFiles })),
+)
+const OpsPage = lazy(() => import('./components/ops/OpsPage').then(module => ({ default: module.OpsPage })))
+const WallView = lazy(() => import('./components/WallView').then(module => ({ default: module.WallView })))
 const HelpModal = lazy(() => import('./components/HelpModal').then(module => ({ default: module.HelpModal })))
-const NewSessionModal = lazy(() => import('./components/NewSessionModal').then(module => ({ default: module.NewSessionModal })))
+const NewSessionModal = lazy(() =>
+  import('./components/NewSessionModal').then(module => ({ default: module.NewSessionModal })),
+)
+const ConversationSwitchDialog = lazy(() =>
+  import('./components/ConversationSwitchDialog').then(module => ({ default: module.ConversationSwitchDialog })),
+)
 const Overview = lazy(() => import('./components/Overview').then(module => ({ default: module.Overview })))
-const QuickSwitcher = lazy(() => import('./components/QuickSwitcher').then(module => ({ default: module.QuickSwitcher })))
+const QuickSwitcher = lazy(() =>
+  import('./components/QuickSwitcher').then(module => ({ default: module.QuickSwitcher })),
+)
 const Settings = lazy(() => import('./components/Settings').then(module => ({ default: module.Settings })))
 const Setup = lazy(() => import('./components/Setup').then(module => ({ default: module.Setup })))
 const Terminal = lazy(() => import('./components/Terminal').then(module => ({ default: module.Terminal })))
 
 function getViewFromPath(): { view: View; sessionKey: string | null } {
+  if (window.location.pathname === '/admin') return { view: 'admin', sessionKey: null }
+  if (window.location.pathname === '/monitoring') return { view: 'monitoring', sessionKey: null }
+  if (window.location.pathname === '/ops') return { view: 'ops', sessionKey: null }
+  if (window.location.pathname === '/wall') return { view: 'wall', sessionKey: null }
+  if (window.location.pathname === '/loops') return { view: 'loops', sessionKey: null }
+  if (window.location.pathname === '/agents') return { view: 'agents', sessionKey: null }
+  if (window.location.pathname === '/secrets') return { view: 'secrets', sessionKey: null }
+  if (window.location.pathname === '/files') return { view: 'files', sessionKey: null }
   if (window.location.pathname === '/settings') {
     return { view: 'settings', sessionKey: null }
   }
@@ -54,52 +139,141 @@ function getViewFromPath(): { view: View; sessionKey: string | null } {
   return { view: 'overview', sessionKey: null }
 }
 
-function AppInner({ onLogout, pwaInstall }: { onLogout?: () => void; pwaInstall: PWAInstallState }) {
+function AppInner({
+  authMode,
+  role,
+  username,
+  onLogout,
+  onCheckAuthStatus,
+  pwaInstall,
+}: {
+  authMode: AuthMode
+  role: AccountRole | null
+  username: string | null
+  onLogout?: () => void
+  onCheckAuthStatus?: () => Promise<boolean>
+  pwaInstall: PWAInstallState
+}) {
   const {
     state: applicationState,
     sessions,
+    freeSessions,
     hosts,
     toolEvents: allToolEvents,
     activity,
     rehydrate,
   } = useApplicationState()
-  const refresh = useCallback(async () => { rehydrate() }, [rehydrate])
-  const getSessionEvents = useCallback((key: string) => {
-    const { host, name } = parseSessionKey(key)
-    return allToolEvents.filter(event => event.host === host && event.session === name)
-  }, [allToolEvents])
-  const sessionNeedsAttention = useCallback((key: string) => (
-    getSessionEvents(key).some(event => event.status === 'waiting')
-  ), [getSessionEvents])
+  const [adminUsers, setAdminUsers] = useState<AccountDirectoryEntry[]>([])
+  const usersById = useMemo(() => {
+    const map = new Map<string, string>()
+    for (const user of adminUsers) {
+      map.set(user.id, user.username)
+    }
+    return map
+  }, [adminUsers])
+
+  useEffect(() => {
+    if (!role) return
+    let cancelled = false
+    fetchAccountDirectory()
+      .then(loaded => {
+        if (!cancelled) setAdminUsers(loaded)
+      })
+      .catch(() => {})
+    return () => {
+      cancelled = true
+    }
+  }, [role])
+
+  useEffect(() => {
+    if (!role) return
+    const hasUnknownOwner = sessions.some(
+      session => Boolean(session.owner) && !usersById.has(session.owner!),
+    )
+    if (!hasUnknownOwner) return
+    let cancelled = false
+    fetchAccountDirectory()
+      .then(loaded => {
+        if (!cancelled) setAdminUsers(loaded)
+      })
+      .catch(() => {})
+    return () => {
+      cancelled = true
+    }
+  }, [role, sessions, usersById])
+
+  useEffect(() => {
+    if (
+      authMode === 'accounts' &&
+      (applicationState.connection === 'reconnecting' || applicationState.connection === 'auth-required')
+    ) {
+      void onCheckAuthStatus?.()
+    }
+  }, [applicationState.connection, authMode, onCheckAuthStatus])
+
+  const refresh = useCallback(async () => {
+    rehydrate()
+  }, [rehydrate])
+  const getSessionEvents = useCallback(
+    (key: string) => {
+      const { host, name } = parseSessionKey(key)
+      return allToolEvents.filter(event => event.host === host && event.session === name)
+    },
+    [allToolEvents],
+  )
+  const sessionNeedsAttention = useCallback(
+    (key: string) => getSessionEvents(key).some(event => event.status === 'waiting'),
+    [getSessionEvents],
+  )
   const getSessionActivity = useCallback((key: string) => activity.get(key), [activity])
   const dismissEvent = useCallback(async (event: ToolEvent) => {
     await fetch('/api/tool-event', {
       method: 'DELETE',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        host: event.host || '', session: event.session,
-        window: event.window, pane: event.pane || '',
+        host: event.host || '',
+        session: event.session,
+        window: event.window,
+        pane: event.pane || '',
       }),
     })
   }, [])
   const dismissAllEvents = useCallback(async () => {
+    if (role === 'user') {
+      const actionable = allToolEvents.filter(event => event.status === 'waiting' || event.status === 'error')
+      await Promise.all(actionable.map(event => dismissEvent(event)))
+      return
+    }
     await fetch('/api/tool-events', { method: 'DELETE' })
-  }, [])
-  const { pushState, subscribe: pushSubscribe, unsubscribe: pushUnsubscribe } = usePushNotifications()
+  }, [allToolEvents, dismissEvent, role])
+  const { pushState, subscribe: pushSubscribe, unsubscribe: pushUnsubscribe } = usePushNotifications(role !== 'user')
   const { processToolEvent } = useNotifications(pushState === 'subscribed')
   const [currentView, setCurrentView] = useState<View>(() => getViewFromPath().view)
   const [selectedSession, setSelectedSession] = useState<string | null>(() => getViewFromPath().sessionKey)
   const [serverVersion, setServerVersion] = useState<string | null>(null)
   const loadedVersionRef = useRef<string | null>(null)
-  const updateAvailable = loadedVersionRef.current !== null && serverVersion !== null && serverVersion !== loadedVersionRef.current
+  const updateAvailable =
+    loadedVersionRef.current !== null && serverVersion !== null && serverVersion !== loadedVersionRef.current
   const [quickSwitcherOpen, setQuickSwitcherOpen] = useState(false)
   const [newSessionModalOpen, setNewSessionModalOpen] = useState(false)
+  const [newSessionPreset, setNewSessionPreset] = useState<{
+    agent?: NewSessionAgent
+    cwd?: string
+    profile?: string
+  } | null>(null)
+  const [conversationSwitchTarget, setConversationSwitchTarget] = useState<ConversationTarget | null>(null)
+  const [pendingWallSession, setPendingWallSession] = useState<string | null>(null)
   const terminalContainerRef = useRef<HTMLDivElement>(null)
   const terminalActionsRef = useRef<TerminalCommandActions | null>(null)
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false)
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(currentView === 'wall')
+  const [headerTalkSlot, setHeaderTalkSlot] = useState<HTMLElement | null>(null)
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false)
   const [terminalFullscreen, setTerminalFullscreen] = useState(false)
   const [zenMode, setZenMode] = useState(false)
+  // Inside a session, the explorer can replace the terminal on screen while
+  // the terminal stays connected underneath.
+  const [sessionPanel, setSessionPanel] = useState<SessionPanel>('terminal')
+  useEffect(() => setSessionPanel('terminal'), [selectedSession])
   const [helpOpen, setHelpOpen] = useState(false)
   const [runtimeError, setRuntimeError] = useState<string | null>(null)
   const pendingSessionRef = useRef<string | null>(null)
@@ -108,12 +282,26 @@ function AppInner({ onLogout, pwaInstall }: { onLogout?: () => void; pwaInstall:
   const { prefs, loaded: preferencesLoaded } = usePreferences()
   const workspacePreferences = useWorkspacePreferences()
   const terminalDrafts = useTerminalDrafts()
-  const workspace = useMemo(() => buildWorkspaceViewModel(sessions, allToolEvents, activity, hosts), [sessions, allToolEvents, activity, hosts])
+  const resolveOwner = useCallback(
+    (owner: string | null | undefined) =>
+      resolveOwnerName(owner, {
+        usersById,
+        currentUsername: username,
+        currentRole: role,
+      }),
+    [role, username, usersById],
+  )
+  const workspace = useMemo(
+    () => buildWorkspaceViewModel(sessions, allToolEvents, activity, hosts, resolveOwner),
+    [sessions, allToolEvents, activity, hosts, resolveOwner],
+  )
+  // Wait for owner names before initializing the account's Wall.
+  const wallReady = !role || !username || usersById.size > 0
+  const localHostIds = useMemo(() => new Set(hosts.filter(host => host.local).map(host => host.id)), [hosts])
+  const mic = useMicStream(localHostIds.size > 0)
 
   useEffect(() => {
-    const metadata = applicationState.projection.metadata?.server as
-      | { version?: string }
-      | undefined
+    const metadata = applicationState.projection.metadata?.server as { version?: string } | undefined
     const version = metadata?.version || null
     if (!loadedVersionRef.current && version) loadedVersionRef.current = version
     setServerVersion(version)
@@ -122,15 +310,21 @@ function AppInner({ onLogout, pwaInstall }: { onLogout?: () => void; pwaInstall:
   const notifiedEventsRef = useRef<Set<string> | null>(null)
   useEffect(() => {
     if (applicationState.connection !== 'ready') return
-    const signatures = new Set(allToolEvents.map(event => [
-      event.host, event.session, event.window, event.pane,
-      event.tool, event.status, event.timestamp,
-    ].join('|')))
+    const signatures = new Set(
+      allToolEvents.map(event =>
+        [event.host, event.session, event.window, event.pane, event.tool, event.status, event.timestamp].join('|'),
+      ),
+    )
     if (notifiedEventsRef.current) {
       for (const event of allToolEvents) {
         const signature = [
-          event.host, event.session, event.window, event.pane,
-          event.tool, event.status, event.timestamp,
+          event.host,
+          event.session,
+          event.window,
+          event.pane,
+          event.tool,
+          event.status,
+          event.timestamp,
         ].join('|')
         if (!notifiedEventsRef.current.has(signature)) processToolEvent(event)
       }
@@ -144,12 +338,13 @@ function AppInner({ onLogout, pwaInstall }: { onLogout?: () => void; pwaInstall:
     if (!onLogout || !prefs.lock_timeout_minutes) return
 
     const idleMs = prefs.lock_timeout_minutes * 60 * 1000
-    const bgMs = prefs.lock_background_faster && prefs.lock_background_minutes
-      ? prefs.lock_background_minutes * 60 * 1000
-      : idleMs
+    const bgMs =
+      prefs.lock_background_faster && prefs.lock_background_minutes ? prefs.lock_background_minutes * 60 * 1000 : idleMs
 
     // Track user activity
-    const onActivity = () => { lastActivityRef.current = Date.now() }
+    const onActivity = () => {
+      lastActivityRef.current = Date.now()
+    }
     const events = ['keydown', 'click', 'scroll', 'touchstart', 'mousemove'] as const
     const opts: AddEventListenerOptions = { passive: true, capture: true }
     events.forEach(e => document.addEventListener(e, onActivity, opts))
@@ -187,8 +382,14 @@ function AppInner({ onLogout, pwaInstall }: { onLogout?: () => void; pwaInstall:
   useEffect(() => {
     if (!preferencesLoaded || sidebarDefaultAppliedRef.current) return
     sidebarDefaultAppliedRef.current = true
-    setSidebarCollapsed(Boolean(prefs.sidebar.default_collapsed))
-  }, [preferencesLoaded, prefs.sidebar.default_collapsed])
+    setSidebarCollapsed(currentView === 'wall' || Boolean(prefs.sidebar.default_collapsed))
+  }, [currentView, preferencesLoaded, prefs.sidebar.default_collapsed])
+
+  useEffect(() => {
+    if (currentView !== 'wall') return
+    setSidebarCollapsed(true)
+    setMobileSidebarOpen(false)
+  }, [currentView])
 
   // Sync URL -> state on popstate (back/forward)
   useEffect(() => {
@@ -203,31 +404,56 @@ function AppInner({ onLogout, pwaInstall }: { onLogout?: () => void; pwaInstall:
 
   // Navigate to a session or view (push history)
   // sessKey is either "name" (local) or "host/name" (remote)
-  const navigateTo = useCallback((sessKey: string | null, view?: View) => {
-    let path: string
-    if (view === 'settings') {
-      path = '/settings'
-    } else if (view === 'setup') {
-      path = '/setup'
-    } else if (sessKey) {
-      const { host, name } = parseSessionKey(sessKey)
-      path = `/session/${encodeURIComponent(host)}/${encodeURIComponent(name)}`
-    } else {
-      path = '/'
-    }
-    if (window.location.pathname !== path) {
-      window.history.pushState(null, '', path)
-    }
-    setSelectedSession(sessKey)
-    setCurrentView(view || (sessKey ? 'session' : 'overview'))
-  }, [])
+  const navigateTo = useCallback(
+    (sessKey: string | null, view?: View) => {
+      let path: string
+      if (
+        view === 'monitoring' ||
+        view === 'wall' ||
+        view === 'admin' ||
+        view === 'files' ||
+        view === 'ops' ||
+        view === 'loops' ||
+        view === 'agents' ||
+        view === 'secrets'
+      ) {
+        path = `/${view}`
+      } else if (view === 'settings') {
+        path = '/settings'
+      } else if (view === 'setup') {
+        path = '/setup'
+      } else if (sessKey) {
+        const { host, name } = parseSessionKey(sessKey)
+        path = `/session/${encodeURIComponent(host)}/${encodeURIComponent(name)}`
+      } else {
+        path = '/'
+      }
+      if (window.location.pathname !== path) {
+        window.history.pushState(null, '', path)
+      }
+      const nextView = view || (sessKey ? 'session' : 'overview')
+      const update = () => {
+        setSelectedSession(sessKey)
+        setCurrentView(nextView)
+      }
+      const transition = document.startViewTransition
+      if (
+        nextView !== currentView &&
+        transition &&
+        !(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false)
+      ) {
+        try {
+          transition.call(document, () => flushSync(update))
+        } catch {
+          update()
+        }
+      } else update()
+    },
+    [currentView],
+  )
 
   useEffect(() => {
-    if (
-      defaultViewAppliedRef.current
-      || !preferencesLoaded
-      || applicationState.connection !== 'ready'
-    ) {
+    if (defaultViewAppliedRef.current || !preferencesLoaded || applicationState.connection !== 'ready') {
       return
     }
     defaultViewAppliedRef.current = true
@@ -236,11 +462,7 @@ function AppInner({ onLogout, pwaInstall }: { onLogout?: () => void; pwaInstall:
     const target = workspacePreferences.recent.find(candidate => workspace.byTarget.has(candidate))
     if (!target) return
     const { host, name } = parseSessionKey(target)
-    window.history.replaceState(
-      null,
-      '',
-      `/session/${encodeURIComponent(host)}/${encodeURIComponent(name)}`,
-    )
+    window.history.replaceState(null, '', `/session/${encodeURIComponent(host)}/${encodeURIComponent(name)}`)
     setSelectedSession(target)
     setCurrentView('session')
   }, [
@@ -251,17 +473,32 @@ function AppInner({ onLogout, pwaInstall }: { onLogout?: () => void; pwaInstall:
     workspacePreferences.recent,
   ])
 
-  // If selected session was removed, go back to overview
+  // Redirect forbidden views for current role
+  useEffect(() => {
+    if (currentView === 'admin' && role !== 'admin') {
+      navigateTo(null)
+      return
+    }
+    if (role === 'user' && (currentView === 'setup' || currentView === 'ops' || currentView === 'agents' || currentView === 'secrets')) {
+      navigateTo(null)
+    }
+  }, [currentView, navigateTo, role])
+
+  // If selected session was removed or is not owned by the current user, go back to overview
   // (don't bounce if we're waiting for a newly created session to appear)
   useEffect(() => {
     if (pendingSessionRef.current && sessions.some(s => sessionKey(s) === pendingSessionRef.current)) {
       pendingSessionRef.current = null
     }
     if (selectedSession && selectedSession === pendingSessionRef.current) return
-    if (selectedSession && sessions.length > 0 && !sessions.find(s => sessionKey(s) === selectedSession)) {
+    if (
+      selectedSession &&
+      (sessions.length > 0 || (authMode === 'accounts' && applicationState.connection === 'ready')) &&
+      !sessions.find(s => sessionKey(s) === selectedSession)
+    ) {
       navigateTo(null)
     }
-  }, [sessions, selectedSession, navigateTo])
+  }, [applicationState.connection, authMode, sessions, selectedSession, navigateTo])
 
   const handleSessionSelect = (session: Session) => {
     setMobileSidebarOpen(false)
@@ -272,26 +509,35 @@ function AppInner({ onLogout, pwaInstall }: { onLogout?: () => void; pwaInstall:
 
   const refocusTerminal = useCallback(() => {
     requestAnimationFrame(() => {
-      const textarea = terminalContainerRef.current?.querySelector('textarea.xterm-helper-textarea') as HTMLTextAreaElement | null
+      if (isEditingOutsideTerminal()) return
+      const textarea = terminalContainerRef.current?.querySelector(
+        'textarea.xterm-helper-textarea',
+      ) as HTMLTextAreaElement | null
       textarea?.focus()
     })
   }, [])
 
-  const jumpToSession = useCallback(async (sessKey: string, windowIndex?: number, pane?: string) => {
-    navigateTo(sessKey, 'session')
-    if (windowIndex !== undefined) {
-      const { host, name } = parseSessionKey(sessKey)
-      try {
-        await postRuntimeMutation('/api/session/select-window', {
-          host_id: host, session: name, window: windowIndex, pane: pane || undefined,
-        })
-      } catch (err) {
-        console.error('Failed to select window:', err)
-        setRuntimeError(err instanceof Error ? err.message : 'The session action failed.')
+  const jumpToSession = useCallback(
+    async (sessKey: string, windowIndex?: number, pane?: string) => {
+      navigateTo(sessKey, 'session')
+      if (windowIndex !== undefined) {
+        const { host, name } = parseSessionKey(sessKey)
+        try {
+          await postRuntimeMutation('/api/session/select-window', {
+            host_id: host,
+            session: name,
+            window: windowIndex,
+            pane: pane || undefined,
+          })
+        } catch (err) {
+          console.error('Failed to select window:', err)
+          setRuntimeError(errorMessage(err))
+        }
       }
-    }
-    setTimeout(() => refocusTerminal(), 200)
-  }, [navigateTo, refocusTerminal])
+      setTimeout(() => refocusTerminal(), 200)
+    },
+    [navigateTo, refocusTerminal],
+  )
 
   const navigateToSettings = useCallback(() => {
     navigateTo(null, 'settings')
@@ -302,37 +548,76 @@ function AppInner({ onLogout, pwaInstall }: { onLogout?: () => void; pwaInstall:
     if (selectedSession) refocusTerminal()
   }, [selectedSession, refocusTerminal])
 
-  const handleQuickSwitch = useCallback(async (sessKey: string, windowIndex?: number) => {
-    setQuickSwitcherOpen(false)
-    workspacePreferences.recordRecent(sessKey)
-    navigateTo(sessKey)
-    if (windowIndex !== undefined) {
-      const { host, name } = parseSessionKey(sessKey)
-      try {
-        await postRuntimeMutation('/api/session/select-window', {
-          host_id: host, session: name, window: windowIndex,
-        })
-      } catch (err) {
-        console.error('Failed to select window:', err)
-        setRuntimeError(err instanceof Error ? err.message : 'The session action failed.')
+  const handleQuickSwitch = useCallback(
+    async (sessKey: string, windowIndex?: number) => {
+      setQuickSwitcherOpen(false)
+      workspacePreferences.recordRecent(sessKey)
+      navigateTo(sessKey)
+      if (windowIndex !== undefined) {
+        const { host, name } = parseSessionKey(sessKey)
+        try {
+          await postRuntimeMutation('/api/session/select-window', {
+            host_id: host,
+            session: name,
+            window: windowIndex,
+          })
+        } catch (err) {
+          console.error('Failed to select window:', err)
+          setRuntimeError(errorMessage(err))
+        }
       }
-    }
-    // Refocus after navigation and window switch settle
-    setTimeout(() => refocusTerminal(), 200)
-  }, [navigateTo, refocusTerminal, workspacePreferences])
+      // Refocus after navigation and window switch settle
+      setTimeout(() => refocusTerminal(), 200)
+    },
+    [navigateTo, refocusTerminal, workspacePreferences],
+  )
 
-  const openNewSessionModal = useCallback(() => {
-    setQuickSwitcherOpen(false)
-    setNewSessionModalOpen(true)
-  }, [])
+  const openNewSessionModal = useCallback(
+    (preset?: { agent?: NewSessionAgent; cwd?: string; profile?: string }) => {
+      setQuickSwitcherOpen(false)
+      setNewSessionPreset(preset ?? null)
+      setNewSessionModalOpen(true)
+    },
+    [],
+  )
 
-  const handleCreateSession = useCallback(async (name: string, hostId: string) => {
-    setNewSessionModalOpen(false)
-    try {
-      await postRuntimeMutation('/api/session/new', {
-        host_id: hostId, session: name,
-      })
-      const sessKey = `${hostId}/${name}`
+  const handleCreateSession = useCallback(
+    async (name: string, hostId: string, options?: { cwd?: string; agent?: NewSessionAgent; profile?: string }) => {
+      setNewSessionModalOpen(false)
+      setNewSessionPreset(null)
+      try {
+        await postRuntimeMutation('/api/session/new', {
+          host_id: hostId,
+          session: name,
+          ...options,
+        })
+        const sessKey = `${hostId}/${name}`
+        workspacePreferences.recordRecent(sessKey)
+        if (currentView === 'wall') {
+          setPendingWallSession(sessKey)
+          await refresh()
+          return
+        }
+        pendingSessionRef.current = sessKey
+        navigateTo(sessKey)
+        await refresh()
+        window.setTimeout(() => {
+          if (pendingSessionRef.current === sessKey) pendingSessionRef.current = null
+        }, 10_000)
+        setTimeout(() => refocusTerminal(), 300)
+      } catch (err) {
+        console.error('Failed to create session:', err)
+        setRuntimeError(errorMessage(err))
+        pendingSessionRef.current = null
+      }
+    },
+    [currentView, navigateTo, refresh, refocusTerminal, workspacePreferences],
+  )
+
+  // A container shell opened from the Containers page is a new tmux session:
+  // wait for it like a session created from the dialog.
+  const openCreatedSession = useCallback(
+    async (sessKey: string) => {
       workspacePreferences.recordRecent(sessKey)
       pendingSessionRef.current = sessKey
       navigateTo(sessKey)
@@ -341,12 +626,9 @@ function AppInner({ onLogout, pwaInstall }: { onLogout?: () => void; pwaInstall:
         if (pendingSessionRef.current === sessKey) pendingSessionRef.current = null
       }, 10_000)
       setTimeout(() => refocusTerminal(), 300)
-    } catch (err) {
-      console.error('Failed to create session:', err)
-      setRuntimeError(err instanceof Error ? err.message : 'The session action failed.')
-      pendingSessionRef.current = null
-    }
-  }, [navigateTo, refresh, refocusTerminal, workspacePreferences])
+    },
+    [navigateTo, refresh, refocusTerminal, workspacePreferences],
+  )
 
   const toggleFullscreen = useCallback(() => {
     setTerminalFullscreen(f => !f)
@@ -372,16 +654,17 @@ function AppInner({ onLogout, pwaInstall }: { onLogout?: () => void; pwaInstall:
 
   const showingTerminal = currentView === 'session' && !!selectedSession
   const activeSession = selectedSession
-    ? sessions.find(session => sessionKey(session) === selectedSession) ?? null
+    ? (sessions.find(session => sessionKey(session) === selectedSession) ?? null)
     : null
-  const activeHost = activeSession
-    ? hosts.find(host => host.id === activeSession.host) ?? null
-    : null
+  const activeHost = activeSession ? (hosts.find(host => host.id === activeSession.host) ?? null) : null
   const activeWindow = activeSession?.windows.find(window => window.active)
   const activePane = activeWindow?.panes.find(pane => pane.active)
+  const openConversationSwitch = showingTerminal && activeSession && activePane
+    ? () => setConversationSwitchTarget({ host_id: activeSession.host, session: activeSession.name, pane: activePane.id })
+    : undefined
   const activeToolEvent = selectedSession
-    ? getSessionEvents(selectedSession).find(event => event.status === 'waiting' || event.status === 'error')
-      ?? getSessionEvents(selectedSession)[0]
+    ? (getSessionEvents(selectedSession).find(event => event.status === 'waiting' || event.status === 'error') ??
+      getSessionEvents(selectedSession)[0])
     : undefined
   const retryTerminal = useCallback(() => {
     rehydrate()
@@ -391,51 +674,128 @@ function AppInner({ onLogout, pwaInstall }: { onLogout?: () => void; pwaInstall:
     terminalActionsRef.current = actions
   }, [])
 
-  const commandHandlers = useMemo<Partial<Record<CommandId, CommandHandler>>>(() => ({
-    'palette.open': () => setQuickSwitcherOpen(value => !value),
-    'help.open': () => {
-      setQuickSwitcherOpen(false)
-      setHelpOpen(value => !value)
+  const moveSession = useCallback(
+    (offset: number) => {
+      if (!workspace.sessions.length) return
+      const index = workspace.sessions.findIndex(session => session.key === selectedSession)
+      const next =
+        workspace.sessions[
+          index < 0
+            ? offset > 0
+              ? 0
+              : workspace.sessions.length - 1
+            : (index + offset + workspace.sessions.length) % workspace.sessions.length
+        ]
+      void jumpToSession(next.key)
     },
-    'navigation.overview': () => navigateTo(null),
-    'navigation.settings': navigateToSettings,
-    'session.new': openNewSessionModal,
-    'connection.reconnect': () => terminalActionsRef.current?.reconnect(),
-    'terminal.fullscreen': toggleFullscreen,
-    'terminal.zen': toggleZen,
-    'workspace.sidebar.toggle': () => setSidebarCollapsed(value => !value),
-    'attention.next': goToNextAlert,
-    ...(onLogout ? { 'account.sign-out': onLogout } : {}),
-  }), [goToNextAlert, navigateTo, navigateToSettings, onLogout, openNewSessionModal, toggleFullscreen, toggleZen])
+    [workspace.sessions, selectedSession, jumpToSession],
+  )
+  const attentionCount = allToolEvents.filter(e => e.status === 'waiting' || e.status === 'error').length
 
-  const commands = useMemo(() => createCommandRegistry({
-    environment: {
-      hasTerminalTarget: showingTerminal,
-      canReconnect: showingTerminal,
-      canSignOut: Boolean(onLogout),
-      hasAttention: allToolEvents.some(event => event.status === 'waiting' || event.status === 'error'),
-    },
-    handlers: commandHandlers,
-    quickSwitcherShortcut: prefs.quick_switcher_shortcut,
-  }), [allToolEvents, commandHandlers, onLogout, prefs.quick_switcher_shortcut, showingTerminal])
+  const commandHandlers = useMemo<Partial<Record<CommandId, CommandHandler>>>(
+    () => ({
+      'palette.open': () => setQuickSwitcherOpen(value => !value),
+      'help.open': () => {
+        setQuickSwitcherOpen(false)
+        setHelpOpen(value => !value)
+      },
+      'navigation.overview': () => navigateTo(null),
+      'navigation.settings': navigateToSettings,
+      'navigation.monitoring': () => {
+        navigateTo(null, 'monitoring')
+      },
+      'navigation.wall': () => navigateTo(null, 'wall'),
+      'navigation.loops': () => navigateTo(null, 'loops'),
+      'navigation.files': () => navigateTo(null, 'files'),
+      ...(role === 'admin' ? { 'navigation.admin': () => navigateTo(null, 'admin') } : {}),
+      'session.next': () => moveSession(1),
+      'session.previous': () => moveSession(-1),
+      ...Object.fromEntries(
+        Array.from({ length: 9 }, (_, index) => [
+          `session.select.${index + 1}`,
+          () => {
+            const session = workspace.sessions[index]
+            if (session) void jumpToSession(session.key)
+          },
+        ]),
+      ),
+      'session.new': () => openNewSessionModal(),
+      'connection.reconnect': () => terminalActionsRef.current?.reconnect(),
+      'terminal.fullscreen': toggleFullscreen,
+      'terminal.zen': toggleZen,
+      'workspace.sidebar.toggle': () => setSidebarCollapsed(value => !value),
+      'attention.next': goToNextAlert,
+      ...(onLogout ? { 'account.sign-out': onLogout } : {}),
+    }),
+    [
+      moveSession,
+      workspace.sessions,
+      jumpToSession,
+      goToNextAlert,
+      navigateTo,
+      navigateToSettings,
+      onLogout,
+      openNewSessionModal,
+      toggleFullscreen,
+      toggleZen,
+      role,
+    ],
+  )
+
+  const commands = useMemo(
+    () =>
+      createCommandRegistry({
+        environment: {
+          hasTerminalTarget: showingTerminal,
+          canReconnect: showingTerminal,
+          canSignOut: Boolean(onLogout),
+          hasAttention: allToolEvents.some(event => event.status === 'waiting' || event.status === 'error'),
+          canMonitor: true,
+          isAdmin: role === 'admin',
+          canBrowseFiles: true,
+        },
+        handlers: commandHandlers,
+        quickSwitcherShortcut: prefs.quick_switcher_shortcut,
+      }),
+    [allToolEvents, commandHandlers, onLogout, prefs.quick_switcher_shortcut, role, showingTerminal],
+  )
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       const overlayOpen = quickSwitcherOpen || helpOpen || newSessionModalOpen || mobileSidebarOpen
       let scope: CommandScope = overlayOpen ? 'overlay' : 'workspace'
-      if (!overlayOpen && showingTerminal && terminalContainerRef.current?.contains(document.activeElement)) scope = 'terminal'
+      if (!overlayOpen && showingTerminal && terminalContainerRef.current?.contains(document.activeElement))
+        scope = 'terminal'
       dispatchCommandShortcut(event, commands, scope)
     }
     window.addEventListener('keydown', onKeyDown, true)
     return () => window.removeEventListener('keydown', onKeyDown, true)
   }, [commands, helpOpen, mobileSidebarOpen, newSessionModalOpen, quickSwitcherOpen, showingTerminal])
 
-  const detachBrowserSession = useCallback((target: string) => {
-    // This intentionally changes only browser navigation. It never calls a
-    // tmux lifecycle mutation, so the underlying Session keeps running.
-    if (selectedSession === target) navigateTo(null)
-    setMobileSidebarOpen(false)
-  }, [navigateTo, selectedSession])
+  const detachBrowserSession = useCallback(
+    (target: string) => {
+      // This intentionally changes only browser navigation. It never calls a
+      // tmux lifecycle mutation, so the underlying Session keeps running.
+      if (selectedSession === target) navigateTo(null)
+      setMobileSidebarOpen(false)
+    },
+    [navigateTo, selectedSession],
+  )
+
+  const killSession = useCallback(
+    async (target: string) => {
+      const { host, name } = parseSessionKey(target)
+      try {
+        await postRuntimeMutation('/api/session/kill', { host_id: host, session: name })
+        workspacePreferences.forgetTarget(target)
+        if (selectedSession === target) navigateTo(null)
+        await refresh()
+      } catch (err) {
+        setRuntimeError(errorMessage(err))
+      }
+    },
+    [navigateTo, refresh, selectedSession, workspacePreferences],
+  )
 
   // Dynamic document title
   useEffect(() => {
@@ -444,16 +804,31 @@ function AppInner({ onLogout, pwaInstall }: { onLogout?: () => void; pwaInstall:
       const displayName = session ? session.name : parseSessionKey(selectedSession).name
       const activeWindow = session?.windows?.find(w => w.active)
       if (activeWindow) {
-        document.title = `${displayName}:${activeWindow.index}:${activeWindow.name} — TmuxAtlas`
+        document.title = `${displayName}:${activeWindow.index}:${activeWindow.name} — Atlas`
       } else {
-        document.title = `${displayName} — TmuxAtlas`
+        document.title = `${displayName} — Atlas`
       }
     } else if (currentView === 'settings') {
-      document.title = 'settings — TmuxAtlas'
+      document.title = 'Réglages — Atlas'
+    } else if (currentView === 'admin') {
+      document.title = 'Administration — Atlas'
+    } else if (currentView === 'files') {
+      document.title = 'Fichiers — Atlas'
+    } else if (currentView === 'ops') {
+      document.title = 'Conteneurs — Atlas'
+    } else if (currentView === 'loops') {
+      document.title = 'Boucles — Atlas'
+    } else if (currentView === 'secrets') {
+      document.title = 'Secrets — Atlas'
+    } else if (currentView === 'agents') {
+      document.title = 'Équipes d’agents — Atlas'
     } else {
-      document.title = 'TmuxAtlas'
+      document.title =
+        currentView === 'monitoring' ? 'Monitoring — Atlas' : currentView === 'wall' ? 'Mur — Atlas' : 'Atlas'
     }
-  }, [currentView, selectedSession, sessions])
+    if (attentionCount > 0) document.title = `(${attentionCount}) ${document.title}`
+  }, [currentView, selectedSession, sessions, attentionCount])
+  useAttentionBadge(attentionCount)
 
   // Exit fullscreen when navigating away from terminal
   useEffect(() => {
@@ -463,9 +838,22 @@ function AppInner({ onLogout, pwaInstall }: { onLogout?: () => void; pwaInstall:
     }
   }, [currentView])
 
+  const openSessionFromView = useCallback(
+    (key: string) => {
+      workspacePreferences.recordRecent(key)
+      pendingSessionRef.current = key
+      navigateTo(key)
+      window.setTimeout(() => {
+        if (pendingSessionRef.current === key) pendingSessionRef.current = null
+      }, 10_000)
+      setTimeout(() => refocusTerminal(), 300)
+    },
+    [navigateTo, refocusTerminal, workspacePreferences],
+  )
+
   if (
-    applicationState.instanceId === null
-    && (applicationState.connection === 'connecting' || applicationState.connection === 'rehydrating')
+    applicationState.instanceId === null &&
+    (applicationState.connection === 'connecting' || applicationState.connection === 'rehydrating')
   ) {
     return (
       <>
@@ -476,14 +864,47 @@ function AppInner({ onLogout, pwaInstall }: { onLogout?: () => void; pwaInstall:
   }
 
   return (
-    <div className="app-shell flex flex-col bg-background text-foreground">
-      {(!zenMode
-        || applicationState.connection === 'auth-required'
-        || applicationState.connection === 'reload-required') && (
-        <StateConnectionNotice
-          state={applicationState.connection}
-          onAuthRequired={onLogout}
+    <AccountRoleContext.Provider value={role}>
+    <AgentSummaryProvider
+      enabled={role !== 'user'}
+      localHostId={(hosts.find(host => host.local) ?? (hosts.length === 1 ? hosts[0] : undefined))?.id ?? null}
+      onOpen={() => {
+        setMobileSidebarOpen(false)
+        navigateTo(null, 'agents')
+      }}
+    >
+    <div className="app-shell flex flex-col bg-background text-foreground md:flex-row">
+      {!zenMode && (!terminalFullscreen || !prefs.fullscreen_hide_alerts) && (
+        <AppRail
+          currentView={currentView}
+          role={role}
+          attentionCount={attentionCount}
+          onOverview={() => navigateTo(null)}
+          onTerminal={
+            selectedSession || sessions[0]
+              ? () => {
+                  const targetKey = selectedSession || sessionKey(sessions[0])
+                  openSessionFromView(targetKey)
+                }
+              : undefined
+          }
+          onWall={() => navigateTo(null, 'wall')}
+          onLoops={() => navigateTo(null, 'loops')}
+          onMonitoring={() => navigateTo(null, 'monitoring')}
+          onAgents={role !== 'user' ? () => navigateTo(null, 'agents') : undefined}
+          onFiles={() => navigateTo(null, 'files')}
+          onOps={role !== 'user' ? () => navigateTo(null, 'ops') : undefined}
+          onSecrets={role !== 'user' ? () => navigateTo(null, 'secrets') : undefined}
+          onAdmin={role === 'admin' ? () => navigateTo(null, 'admin') : undefined}
+          onSetup={role !== 'user' ? () => navigateTo(null, 'setup') : undefined}
+          onSettings={navigateToSettings}
         />
+      )}
+      <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
+      {(!zenMode ||
+        applicationState.connection === 'auth-required' ||
+        applicationState.connection === 'reload-required') && (
+        <StateConnectionNotice state={applicationState.connection} onAuthRequired={onLogout} />
       )}
       {helpOpen && (
         <Suspense fallback={null}>
@@ -504,7 +925,7 @@ function AppInner({ onLogout, pwaInstall }: { onLogout?: () => void; pwaInstall:
           <QuickSwitcher
             workspace={workspace}
             commands={commands}
-            pinnedTargets={workspacePreferences.pinned}
+            pinnedTargets={[]}
             recentTargets={workspacePreferences.recent}
             onSelect={handleQuickSwitch}
             onClose={closeQuickSwitcher}
@@ -515,28 +936,71 @@ function AppInner({ onLogout, pwaInstall }: { onLogout?: () => void; pwaInstall:
         <Suspense fallback={null}>
           <NewSessionModal
             hosts={hosts}
+            initialAgent={newSessionPreset?.agent}
+            initialCwd={newSessionPreset?.cwd}
+            initialProfile={newSessionPreset?.profile}
             onCreateSession={handleCreateSession}
-            onClose={() => setNewSessionModalOpen(false)}
+            onClose={() => {
+              setNewSessionModalOpen(false)
+              setNewSessionPreset(null)
+            }}
+          />
+        </Suspense>
+      )}
+      {conversationSwitchTarget && (
+        <Suspense fallback={null}>
+          <ConversationSwitchDialog
+            target={conversationSwitchTarget}
+            onClose={() => setConversationSwitchTarget(null)}
+            onResume={() => {
+              setConversationSwitchTarget(null)
+              if (showingTerminal && selectedSession === `${conversationSwitchTarget.host_id}/${conversationSwitchTarget.session}`) {
+                setSessionPanel('terminal')
+                requestAnimationFrame(refocusTerminal)
+              }
+            }}
           />
         </Suspense>
       )}
       {/* TopBar - full width */}
       {!zenMode && (!terminalFullscreen || !prefs.fullscreen_hide_alerts) && (
-        <TopBar
-          currentView={currentView}
-          sidebarCollapsed={sidebarCollapsed}
-          onToggleCollapse={() => {
-            if (window.matchMedia('(max-width: 1023px)').matches) setMobileSidebarOpen(open => !open)
-            else setSidebarCollapsed(c => !c)
-          }}
-          onOverview={() => navigateTo(null)}
-          onSettings={navigateToSettings}
-          onNewSession={openNewSessionModal}
-          events={allToolEvents}
-          onJumpToSession={jumpToSession}
-          onDismiss={dismissEvent}
-          onDismissAll={dismissAllEvents}
-        />
+        <div className={showingTerminal ? 'hidden md:block' : ''}>
+          <TopBar
+            currentView={currentView}
+            activeSessionLabel={selectedSession ? parseSessionKey(selectedSession).name : undefined}
+            hideNavTabs
+            sidebarHidden={sidebarCollapsed && prefs.sidebar.collapse_mode === 'hidden'}
+            role={role}
+            authMode={authMode}
+            username={username}
+            onToggleCollapse={() => {
+              if (window.matchMedia('(max-width: 1023px)').matches) setMobileSidebarOpen(open => !open)
+              else setSidebarCollapsed(c => !c)
+            }}
+            onOverview={() => navigateTo(null)}
+            onMonitoring={() => navigateTo(null, 'monitoring')}
+            onWall={() => navigateTo(null, 'wall')}
+            onLoops={() => navigateTo(null, 'loops')}
+            onAgents={role !== 'user' ? () => navigateTo(null, 'agents') : undefined}
+            onFiles={() => navigateTo(null, 'files')}
+            onOps={role !== 'user' ? () => navigateTo(null, 'ops') : undefined}
+            onSecrets={role !== 'user' ? () => navigateTo(null, 'secrets') : undefined}
+            onAdmin={role === 'admin' ? () => navigateTo(null, 'admin') : undefined}
+            onOpenPalette={() => setQuickSwitcherOpen(true)}
+            onSettings={navigateToSettings}
+            onLogout={onLogout}
+            onNewSession={() => openNewSessionModal()}
+            onSwitchConversation={openConversationSwitch}
+            mic={mic}
+            onTalkSlotChange={setHeaderTalkSlot}
+            onHelp={() => setHelpOpen(true)}
+            updateAvailable={updateAvailable}
+            events={allToolEvents}
+            onJumpToSession={jumpToSession}
+            onDismiss={dismissEvent}
+            onDismissAll={dismissAllEvents}
+          />
+        </div>
       )}
       {/* Middle: Sidebar + Content */}
       <div className="flex-1 flex overflow-hidden">
@@ -546,11 +1010,12 @@ function AppInner({ onLogout, pwaInstall }: { onLogout?: () => void; pwaInstall:
             selectedSession={selectedSession}
             collapsed={sidebarCollapsed}
             collapseMode={(prefs.sidebar.collapse_mode || 'small') as 'small' | 'hidden'}
-            pinnedTargets={workspacePreferences.pinned}
+            onToggleCollapse={() => setSidebarCollapsed(c => !c)}
             recentTargets={workspacePreferences.recent}
-            onTogglePin={workspacePreferences.togglePin}
             onSessionSelect={handleSessionSelect}
             onDetachSession={detachBrowserSession}
+            canKillSession
+            onKillSession={killSession}
             onSessionRenamed={(oldKey, newKey) => {
               workspacePreferences.replaceTarget(oldKey, newKey)
               if (selectedSession === oldKey) {
@@ -565,13 +1030,26 @@ function AppInner({ onLogout, pwaInstall }: { onLogout?: () => void; pwaInstall:
               }
             }}
             onRuntimeError={setRuntimeError}
+            onNewSession={() => openNewSessionModal()}
             mobileOpen={mobileSidebarOpen}
             onMobileClose={() => setMobileSidebarOpen(false)}
           />
         )}
         <div className="flex-1 flex flex-col overflow-hidden">
-          <Suspense fallback={<div role="status" className="flex-1 grid place-items-center text-sm text-muted-foreground">Loading view…</div>}>
-            {currentView === 'setup' ? (
+          <Suspense
+            fallback={
+              <div role="status" className="flex-1 grid place-items-center text-sm text-muted-foreground">
+                Chargement…
+              </div>
+            }
+          >
+            {currentView === 'admin' && role === 'admin' ? (
+              <AdminPage
+                currentUsername={username}
+                liveSessions={sessions}
+                onUsersChanged={setAdminUsers}
+              />
+            ) : currentView === 'setup' && role !== 'user' ? (
               <Setup onComplete={() => navigateTo(null)} />
             ) : currentView === 'settings' ? (
               <Settings
@@ -579,22 +1057,116 @@ function AppInner({ onLogout, pwaInstall }: { onLogout?: () => void; pwaInstall:
                 onPushSubscribe={pushSubscribe}
                 onPushUnsubscribe={pushUnsubscribe}
                 onLogout={onLogout}
+                authMode={authMode}
+                role={role}
                 pwaInstall={pwaInstall}
               />
-            ) : selectedSession ? (
+            ) : currentView === 'monitoring' ? (
+              <MonitoringPage
+                hosts={hosts}
+                onOpenSession={openSessionFromView}
+                canInspectStorage={role !== 'user'}
+                currentUsername={username}
+              />
+            ) : currentView === 'files' ? (
+              <FilesPage hosts={hosts} />
+            ) : currentView === 'ops' && role !== 'user' ? (
+              <OpsPage onOpenSession={key => void openCreatedSession(key)} />
+            ) : currentView === 'secrets' && role !== 'user' ? (
+              <SecretsPage />
+            ) : currentView === 'agents' && role !== 'user' ? (
+              <AgentsPage onOpenSession={openSessionFromView} />
+            ) : currentView === 'loops' ? (
+              <LoopsPage
+                currentUsername={username}
+                sessions={sessions}
+                onRefreshSessions={refresh}
+                onOpenSession={openSessionFromView}
+              />
+            ) : currentView === 'wall' ? (
+              wallReady && (
+                <WallView
+                  key={role ? username : 'anonymous'}
+                  workspace={workspace}
+                  owner={role ? username : null}
+                  localHosts={localHostIds}
+                  sharedMic={mic}
+                  onNewSession={() => openNewSessionModal()}
+                  pendingSession={pendingWallSession}
+                  onSessionAdded={() => setPendingWallSession(null)}
+                  onOpenSession={(key: string) => void jumpToSession(key)}
+                />
+              )
+            ) : selectedSession && (role !== 'user' || activeSession || selectedSession === pendingSessionRef.current) ? (
+              <div className="flex flex-1 flex-col overflow-hidden">
+                {activeHost?.local === true && !zenMode && (
+                  // On a phone the terminal header holds this switch, to leave the terminal its height.
+                  <div className="hidden md:block">
+                    <SessionPanelTabs value={sessionPanel} onChange={setSessionPanel} />
+                  </div>
+                )}
+                <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
               <div ref={terminalContainerRef} className="flex-1 flex flex-col overflow-hidden">
                 <Terminal
+                  windows={activeSession?.windows}
+                  windowAttention={getSessionEvents(selectedSession).reduce<Record<number, 'error' | 'waiting'>>(
+                    (result, event) => {
+                      if (
+                        event.status === 'error' ||
+                        (event.status === 'waiting' && result[event.window] !== 'error')
+                      ) {
+                        result[event.window] = event.status
+                      }
+                      return result
+                    },
+                    {},
+                  )}
+                  onSelectWindow={index => {
+                    const { host, name } = parseSessionKey(selectedSession)
+                    void selectWindow(host, name, index).catch(err => setRuntimeError(errorMessage(err)))
+                  }}
+                  onSelectPane={pane => {
+                    const { host, name } = parseSessionKey(selectedSession)
+                    void selectPane(host, name, pane).catch(err => setRuntimeError(errorMessage(err)))
+                  }}
+                  onBackToSessions={() => setMobileSidebarOpen(true)}
+                  onHome={() => navigateTo(null)}
+                  onSwitchConversation={openConversationSwitch}
+                  onToggleFiles={
+                    activeHost?.local === true
+                      ? () => setSessionPanel(panel => (panel === 'files' ? 'terminal' : 'files'))
+                      : undefined
+                  }
+                  filesOpen={sessionPanel === 'files'}
+                  onPreviousSession={() => moveSession(-1)}
+                  onNextSession={() => moveSession(1)}
+                  attentionCount={attentionCount}
+                  onOpenAlerts={() => navigateTo(null)}
+                  sessionStatus={workspace.byTarget.get(selectedSession)?.status}
                   sessionName={parseSessionKey(selectedSession).name}
+                  ownerName={
+                    workspace.byTarget.get(selectedSession)?.ownerName ??
+                    resolveOwner(activeSession?.owner)
+                  }
                   hostId={parseSessionKey(selectedSession).host}
                   hostName={activeHost?.name || activeSession?.host_name}
+                  activeAgent={activePane?.agent || (activePane?.current_command && ['claude', 'codex', 'agy', 'opencode', 'copilot'].includes(activePane.current_command) ? activePane.current_command : undefined)}
+                  projectName={workspace.byTarget.get(selectedSession)?.projectName}
                   windowLabel={activeWindow ? `${activeWindow.index}:${activeWindow.name}` : undefined}
                   paneLabel={activePane ? String(activePane.index) : undefined}
-                  toolStatus={activeToolEvent ? `${activeToolEvent.tool} · ${activeToolEvent.status}` : undefined}
+                  toolStatus={activeToolEvent ? `${activeToolEvent.tool} · ${toolEventStatusLabel(activeToolEvent.status)}` : undefined}
                   hubConnection={applicationState.connection}
                   agentOnline={activeSession ? (activeHost?.online ?? activeSession.host_online !== false) : true}
                   sessionAvailable={Boolean(activeSession)}
                   fullscreen={terminalFullscreen}
                   zenMode={zenMode}
+                  hostLocal={activeHost?.local === true}
+                  voiceAllowed
+                  claudeActive={talkAgentOf(activePane) === 'claude'}
+                  agyActive={talkAgentOf(activePane) === 'agy'}
+                  codexActive={talkAgentOf(activePane) === 'codex'}
+                  talkSlot={headerTalkSlot}
+                  sharedMic={mic}
                   onToggleFullscreen={toggleFullscreen}
                   onToggleZen={toggleZen}
                   onRetry={retryTerminal}
@@ -602,49 +1174,87 @@ function AppInner({ onLogout, pwaInstall }: { onLogout?: () => void; pwaInstall:
                   terminalDrafts={terminalDrafts}
                 />
               </div>
-            ) : applicationState.connection === 'ready' && sessions.length === 0 ? (
-              <EmptyWorkspaceState
-                onNewSession={openNewSessionModal}
-                onOpenSetup={() => navigateTo(null, 'setup')}
-              />
+                  {sessionPanel === 'files' && activeHost?.local === true && !zenMode && (
+                    // On a phone the terminal header stays above the files, with the switch back.
+                    <div className="absolute inset-x-0 bottom-0 top-11 z-20 flex bg-background md:top-0">
+                      <SessionFiles key={selectedSession} hosts={hosts} paneId={activePane?.id} />
+                    </div>
+                  )}
+                </div>
+              </div>
+            ) : applicationState.connection === 'ready' && sessions.length === 0 && role !== 'user' ? (
+              <EmptyWorkspaceState onNewSession={openNewSessionModal} onOpenSetup={() => navigateTo(null, 'setup')} />
             ) : (
               <Overview
                 sessions={sessions}
+                freeSessions={freeSessions}
                 hosts={hosts}
+                role={role}
+                currentUsername={username}
+                usersById={usersById}
                 onSessionSelect={handleSessionSelect}
                 getSessionEvents={getSessionEvents}
                 getSessionActivity={getSessionActivity}
                 pendingAlerts={allToolEvents.filter(e => e.status === 'waiting' || e.status === 'error')}
                 onJumpToSession={jumpToSession}
                 onDismissAlert={dismissEvent}
+                onOpenMonitoring={() => navigateTo(null, 'monitoring')}
+                onOpenLoops={() => navigateTo(null, 'loops')}
+                onOpenWall={() => navigateTo(null, 'wall')}
+                onCreateSession={openNewSessionModal}
               />
             )}
           </Suspense>
         </div>
       </div>
-      {/* StatusBar - full width */}
-      {!zenMode && <StatusBar
-        sessionCount={sessions.length}
-        waitingCount={allToolEvents.filter(e => e.status === 'waiting').length}
-        pushState={pushState}
-        version={serverVersion}
-        updateAvailable={updateAvailable}
-        hosts={hosts}
-        agentCount={allToolEvents.filter(e => e.auto_detected || e.status === 'waiting' || e.status === 'error').length}
-        onHelp={() => setHelpOpen(true)}
-      />}
+      {!showingTerminal && !zenMode && (
+        <MobileNav
+          currentView={currentView}
+          attentionCount={attentionCount}
+          role={role}
+          onOverview={() => navigateTo(null)}
+          onSessions={() => setMobileSidebarOpen(true)}
+          onMonitoring={() => navigateTo(null, 'monitoring')}
+          onWall={() => navigateTo(null, 'wall')}
+          onLoops={() => navigateTo(null, 'loops')}
+          onAgents={role !== 'user' ? () => navigateTo(null, 'agents') : undefined}
+          onFiles={() => navigateTo(null, 'files')}
+          onOps={role !== 'user' ? () => navigateTo(null, 'ops') : undefined}
+          onSecrets={role !== 'user' ? () => navigateTo(null, 'secrets') : undefined}
+          onAdmin={role === 'admin' ? () => navigateTo(null, 'admin') : undefined}
+          onSettings={navigateToSettings}
+          onNewSession={() => openNewSessionModal()}
+          onLogout={authMode === 'accounts' ? onLogout : undefined}
+        />
+      )}
+      </div>
     </div>
+    </AgentSummaryProvider>
+    </AccountRoleContext.Provider>
   )
 }
 
 export default function App() {
   useVisualViewportVariables()
-  const prefsProvider = usePreferencesProvider()
   const pwaInstall = usePWAInstall()
   const {
-    loading, authRequired, needsSetup, authenticated, error: authError,
-    rpId, origin, setup, login, logout,
+    loading,
+    authRequired,
+    authMode,
+    needsSetup,
+    authenticated,
+    username,
+    role,
+    error: authError,
+    rpId,
+    origin,
+    setup,
+    login,
+    loginWithPassword,
+    logout,
+    refreshAuthStatus,
   } = useAuth()
+  const prefsProvider = usePreferencesProvider({ localOnly: role === 'user' })
   const [showOnboarding, setShowOnboarding] = useState(false)
 
   // Re-fetch preferences after login (initial fetch may have gotten 401)
@@ -690,17 +1300,25 @@ export default function App() {
   }
 
   if (authRequired && !authenticated) {
+    if (authMode === 'accounts') {
+      return <Login mode="accounts" error={authError} onSubmit={loginWithPassword} />
+    }
     return <Login mode="login" error={authError} rpId={rpId} origin={origin} onSubmit={() => login()} />
   }
 
   if (authenticated && showOnboarding) {
     return (
       <PreferencesContext.Provider value={prefsProvider}>
-        <Suspense fallback={<WorkspaceLoadingState label="Loading setup" />}>
-          <Setup fullPage onComplete={() => {
-            setShowOnboarding(false)
-            try { setBrandStorage('setup-seen', 'true') } catch {}
-          }} />
+        <Suspense fallback={<WorkspaceLoadingState label="Chargement de la configuration" />}>
+          <Setup
+            fullPage
+            onComplete={() => {
+              setShowOnboarding(false)
+              try {
+                setBrandStorage('setup-seen', 'true')
+              } catch {}
+            }}
+          />
         </Suspense>
       </PreferencesContext.Provider>
     )
@@ -709,7 +1327,16 @@ export default function App() {
   return (
     <PreferencesContext.Provider value={prefsProvider}>
       <ApplicationStateProvider>
-        <AppInner onLogout={authRequired ? logout : undefined} pwaInstall={pwaInstall} />
+        <CLIQuotasProvider>
+          <AppInner
+            authMode={authMode}
+            role={role}
+            username={username}
+            onLogout={authRequired ? logout : undefined}
+            onCheckAuthStatus={refreshAuthStatus}
+            pwaInstall={pwaInstall}
+          />
+        </CLIQuotasProvider>
       </ApplicationStateProvider>
     </PreferencesContext.Provider>
   )

@@ -7,6 +7,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/LosFurina/tmuxatlas/pkg/tmux"
 )
 
 const (
@@ -63,6 +65,7 @@ type Session struct {
 	HostKey      HostKey    `json:"host_key"`
 	HostID       string     `json:"host_id"`
 	Name         string     `json:"name"`
+	Owner        tmux.Owner `json:"owner"`
 	TmuxID       string     `json:"tmux_id,omitempty"`
 	Attached     bool       `json:"attached"`
 	Created      time.Time  `json:"created,omitempty"`
@@ -88,7 +91,9 @@ type Pane struct {
 	Width          int       `json:"width"`
 	Height         int       `json:"height"`
 	CurrentCommand string    `json:"current_command,omitempty"`
+	CurrentPath    string    `json:"current_path,omitempty"`
 	PID            int       `json:"pid,omitempty"`
+	Agent          string    `json:"agent,omitempty"`
 }
 
 type ToolEvent struct {
@@ -102,6 +107,7 @@ type ToolEvent struct {
 	Message      string       `json:"message,omitempty"`
 	Timestamp    time.Time    `json:"timestamp"`
 	AutoDetected bool         `json:"auto_detected,omitempty"`
+	Baseline     bool         `json:"baseline,omitempty"`
 }
 
 type Activity struct {

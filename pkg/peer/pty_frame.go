@@ -82,6 +82,10 @@ type PTYControlFrame struct {
 	Cols     uint16 `json:"cols,omitempty"`
 	Rows     uint16 `json:"rows,omitempty"`
 	Reason   string `json:"reason,omitempty"`
+	Data     string `json:"data,omitempty"`
+	Final    bool   `json:"final,omitempty"`
+	// On starts (true) or stops (false) a voice-hold.
+	On bool `json:"on,omitempty"`
 }
 
 func EncodePTYControlFrame(frame PTYControlFrame) ([]byte, error) {
@@ -114,16 +118,43 @@ func (frame PTYControlFrame) Validate() error {
 	if frame.Sequence == 0 {
 		return errors.New("PTY control sequence must be positive")
 	}
+	if frame.On && frame.Type != "voice-hold" {
+		return errors.New("only voice-hold can be on")
+	}
 	switch frame.Type {
+	case "voice-hold":
+		if frame.Cols != 0 || frame.Rows != 0 || frame.Reason != "" || frame.Data != "" || frame.Final {
+			return errors.New("invalid voice-hold control frame")
+		}
+	case "image":
+		if frame.Cols != 0 || frame.Rows != 0 || frame.Reason != "" || len(frame.Data) > 32768 {
+			return errors.New("invalid image control frame")
+		}
 	case "resize":
+		if frame.Data != "" || frame.Final {
+			return errors.New("invalid resize data")
+		}
 		if frame.Cols == 0 || frame.Rows == 0 {
 			return errors.New("PTY resize dimensions must be positive")
 		}
 		if frame.Reason != "" {
 			return errors.New("PTY resize cannot contain reason")
 		}
+	case "use":
+		if frame.Cols != 0 || frame.Rows != 0 || frame.Reason != "" || frame.Data != "" || frame.Final {
+			return errors.New("invalid use control frame")
+		}
+	case "image-result":
+		if frame.Cols != 0 || frame.Rows != 0 || frame.Data != "" || frame.Final || len(frame.Reason) > maxPTYReason {
+			return errors.New("invalid image result")
+		}
+	case "echo":
+		// Password-entry state of the terminal: Reason is "on" or "off".
+		if frame.Cols != 0 || frame.Rows != 0 || frame.Data != "" || frame.Final || (frame.Reason != "on" && frame.Reason != "off") {
+			return errors.New("invalid echo control frame")
+		}
 	case "close", "error":
-		if frame.Cols != 0 || frame.Rows != 0 || len(frame.Reason) > maxPTYReason {
+		if frame.Cols != 0 || frame.Rows != 0 || len(frame.Reason) > maxPTYReason || frame.Data != "" || frame.Final {
 			return errors.New("invalid PTY close/error control frame")
 		}
 	default:

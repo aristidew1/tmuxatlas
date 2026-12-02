@@ -9,7 +9,12 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
 	"strconv"
+	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -21,11 +26,21 @@ import (
 
 	"github.com/LosFurina/tmuxatlas/pkg/activity"
 	"github.com/LosFurina/tmuxatlas/pkg/agentcheck"
+	"github.com/LosFurina/tmuxatlas/pkg/agentteams"
+	"github.com/LosFurina/tmuxatlas/pkg/aiaccounts"
 	"github.com/LosFurina/tmuxatlas/pkg/auth"
+	"github.com/LosFurina/tmuxatlas/pkg/autoloop"
 	"github.com/LosFurina/tmuxatlas/pkg/common"
+	"github.com/LosFurina/tmuxatlas/pkg/dictation"
+	"github.com/LosFurina/tmuxatlas/pkg/files"
 	"github.com/LosFurina/tmuxatlas/pkg/httpguard"
 	"github.com/LosFurina/tmuxatlas/pkg/identity"
 	"github.com/LosFurina/tmuxatlas/pkg/ingress"
+	"github.com/LosFurina/tmuxatlas/pkg/live"
+	"github.com/LosFurina/tmuxatlas/pkg/loops"
+	"github.com/LosFurina/tmuxatlas/pkg/monitor"
+	"github.com/LosFurina/tmuxatlas/pkg/ops"
+	"github.com/LosFurina/tmuxatlas/pkg/paths"
 	"github.com/LosFurina/tmuxatlas/pkg/peer"
 	"github.com/LosFurina/tmuxatlas/pkg/preferences"
 	"github.com/LosFurina/tmuxatlas/pkg/socket"
@@ -33,6 +48,8 @@ import (
 	"github.com/LosFurina/tmuxatlas/pkg/stats"
 	"github.com/LosFurina/tmuxatlas/pkg/tmux"
 	"github.com/LosFurina/tmuxatlas/pkg/toolevents"
+	"github.com/LosFurina/tmuxatlas/pkg/tuiwatch"
+	"github.com/LosFurina/tmuxatlas/pkg/voice"
 	"github.com/LosFurina/tmuxatlas/pkg/webpush"
 	"github.com/LosFurina/tmuxatlas/pkg/ws"
 )
@@ -51,16 +68,28 @@ type Options struct {
 	ActivityTracker  *activity.Tracker
 	PushKeys         *webpush.VAPIDKeys
 	PushStore        *webpush.Store
+	PushSender       *webpush.Sender
 	PrefStore        *preferences.Store
 	AuthEnabled      bool
+	AccountsAuth     *auth.AccountsAuth
 	PasskeyManager   *auth.PasskeyManager
 	SessionMgr       *auth.SessionManager
 	PeerMgr          *peer.Manager
 	PeerHandler      *peer.Handler
 	PairingMgr       *identity.PairingManager
 	PTYRelay         *peer.PTYRelay
-	Detector         *toolevents.Detector
-	LocalOnly        bool
+	Watcher          *toolevents.Watcher
+	// SudoPeers pins the fingerprints of the peers allowed to open sudo
+	// terminals (TMUXATLAS_SUDO_PEERS).
+	SudoPeers string
+	// SudoRequesters lists the fingerprints of the hosts allowed to file sudo
+	// requests (TMUXATLAS_SUDO_REQUESTERS). Empty refuses every request.
+	SudoRequesters string
+	LocalOnly      bool
+	routerObserver func(chi.Routes)
+
+	// live announces changes to the web app; Run sets it.
+	live *live.Announcer
 }
 
 func writeRuntimeError(w http.ResponseWriter, err error) {
@@ -77,8 +106,10 @@ func writeRuntimeError(w http.ResponseWriter, err error) {
 	case peer.ErrorPeerOffline, peer.ErrorPeerRevoked:
 		status = http.StatusServiceUnavailable
 	case peer.ErrorProtocolIncompatible, peer.ErrorCapabilityUnsupported,
-		peer.ErrorRequestConflict, peer.ErrorExecutionUnknown:
+		peer.ErrorRequestConflict, peer.ErrorExecutionUnknown, peer.ErrorPromptChanged, peer.ErrorAlreadyOwned, peer.ErrorNotOwner:
 		status = http.StatusConflict
+	case peer.ErrorUnsupported:
+		status = http.StatusNotImplemented
 	case peer.ErrorQueueFull, peer.ErrorResourceExhausted:
 		status = http.StatusTooManyRequests
 	case peer.ErrorTimeout:
@@ -139,6 +170,19 @@ func handleRemoteSession(w http.ResponseWriter, r *http.Request, opts *Options, 
 		return
 	}
 	defer browserWS.Close()
+	if identity, ok := auth.AccountFromContext(r.Context()); ok {
+		stop := make(chan struct{})
+		defer close(stop)
+		go func() {
+			select {
+			case <-identity.Done:
+				_ = browserWS.Close()
+			case <-r.Context().Done():
+				_ = browserWS.Close()
+			case <-stop:
+			}
+		}()
+	}
 
 	// Generate stream ID and register pending relay
 	owner, err := opts.PTYRelay.RegisterPending(peerConn, target, browserWS)
@@ -151,6 +195,7 @@ func handleRemoteSession(w http.ResponseWriter, r *http.Request, opts *Options, 
 	msg, _ := peer.NewMessage(peer.MsgPTYOpen, peer.PTYOpenPayload{
 		StreamID: owner.StreamID, AttachToken: owner.AttachToken,
 		Generation: peerConn.Generation, Target: target, Cols: cols, Rows: rows,
+		MicID: remoteMicID(peerConn, r.URL.Query().Get("mic")),
 	})
 	if err := peerConn.Send(r.Context(), msg); err != nil {
 		return
@@ -169,6 +214,9 @@ func handleRemoteSession(w http.ResponseWriter, r *http.Request, opts *Options, 
 
 func Run(ctx context.Context, opts *Options) error {
 	logger := logrus.WithField("component", "server")
+	if opts.AccountsAuth != nil && (!opts.AuthEnabled || opts.SessionMgr == nil || opts.AccountsAuth.Sessions != opts.SessionMgr) {
+		return errors.New("configuration de l'authentification comptes incohérente")
+	}
 
 	coordinator := opts.StateCoordinator
 	if coordinator == nil {
@@ -180,6 +228,37 @@ func Run(ctx context.Context, opts *Options) error {
 		defer coordinator.Close()
 		opts.StateCoordinator = coordinator
 	}
+	// Host monitoring only makes sense where TmuxAtlas runs on a real host.
+	var hostMonitor *monitor.Monitor
+	var storageInventory monitor.StorageInventory
+	if opts.Role != "hub" && monitor.Supported() && monitorEnabled(os.Getenv("TMUXATLAS_MONITOR")) {
+		hostMonitor = monitor.New(monitorURLs(os.Getenv("TMUXATLAS_MONITOR_URLS")))
+		go hostMonitor.Run(ctx)
+	}
+	// Ops status (containers, backups) is read from files another account
+	// writes; the hub never talks to Docker itself. See docs/ops.md.
+	var opsMonitor *ops.Monitor
+	if dir := strings.TrimSpace(os.Getenv("TMUXATLAS_OPS_DIR")); dir != "" {
+		opsMonitor = ops.New(dir)
+		go opsMonitor.Run(ctx)
+	}
+	dbBackups := &dbBackupService{}
+	alertEngine := newAlertEngine(ctx, opts, opsMonitor, hostMonitor, dbBackups.signals())
+	var lastNotificationTest atomic.Int64
+	// The browser microphone feeds programs on this host, so it needs local tmux.
+	var browserMic *voice.Mic
+	// Microphones for sessions on other hosts go to those hosts' agents.
+	micRelay := peer.NewMicRelay()
+	if opts.Client != nil && voice.Enabled(os.Getenv("TMUXATLAS_VOICE")) {
+		browserMic = voice.New(opts.Client.TmuxPath())
+		go func() {
+			if err := browserMic.Setup(ctx); err != nil {
+				logrus.WithError(err).Warn("voice setup failed")
+			}
+			browserMic.Run(ctx)
+		}()
+	}
+
 	if opts.PeerMgr != nil {
 		if _, err := coordinator.ReplaceHosts(ctx, opts.PeerMgr.StateHostSnapshots()); err != nil {
 			return fmt.Errorf("initialize canonical host projection: %w", err)
@@ -215,6 +294,15 @@ func Run(ctx context.Context, opts *Options) error {
 			return fmt.Errorf("initialize canonical preferences: %w", err)
 		}
 	}
+	// Change notices for the web app: managers call announcer.Changed(topic) after a
+	// write, open tabs read that topic again (see pkg/live). A topic is listed to the
+	// browser when its manager takes a hook: the pages of that topic then stop polling.
+	announcer := live.New(func(ctx context.Context, key string, counters map[string]uint64) error {
+		_, err := coordinator.SetMetadata(ctx, key, counters)
+		return err
+	}, live.Options{})
+	defer announcer.Close()
+	opts.live = announcer
 	if _, err := coordinator.SetMetadata(ctx, "server", map[string]string{
 		"version": common.VERSION,
 		"commit":  common.COMMIT,
@@ -228,6 +316,11 @@ func Run(ctx context.Context, opts *Options) error {
 	if opts.Tracker != nil {
 		toolEvents := opts.Tracker.Subscribe()
 		defer opts.Tracker.Unsubscribe(toolEvents)
+		for _, event := range opts.Tracker.GetAll() {
+			if _, err := coordinator.ApplyToolEvent(ctx, event, localHostID); err != nil {
+				return fmt.Errorf("initialize canonical tool events: %w", err)
+			}
+		}
 		go func() {
 			for {
 				select {
@@ -303,13 +396,128 @@ func Run(ctx context.Context, opts *Options) error {
 	publicRouter.Use(chimiddleware.StripSlashes)
 	publicRouter.Use(chimiddleware.RequestID)
 	publicRouter.Use(hostValidation)
-	publicRouter.Use(httpguard.GlobalBodyLimitMiddleware(httpguard.GlobalBodyLimit))
+	var fileExplorer *files.Handler
+	if files.Enabled(os.Getenv("TMUXATLAS_FILES")) {
+		fileExplorer = files.New()
+	}
+	var agentTeams *agentteams.Reader
+	if home, homeErr := os.UserHomeDir(); homeErr == nil {
+		agentTeams = agentteams.NewReader(filepath.Join(home, ".claude"))
+	}
+	var loopsMgr *loops.Manager
+	var loopsHandler *loops.Handler
+	if loops.Enabled(os.Getenv("TMUXATLAS_LOOPS")) {
+		if dataDir, dirErr := paths.DataDir(); dirErr == nil {
+			localHostID := ""
+			if opts.PeerMgr != nil {
+				localHostID = opts.PeerMgr.LocalID()
+			}
+			if mgr, mgrErr := loops.NewManager(filepath.Join(dataDir, "loops"), opts.Client, loops.Options{
+				LocalHostID: localHostID,
+				OnSessionCreated: func() {
+					refreshLocalSessionState(opts, localHostID)
+				},
+				Notify:       newLoopNotifier(opts),
+				Changed:      announcer.Hook(live.TopicLoops),
+				QuotaCheck:   newLoopQuotaChecker(hostMonitor),
+				QuotaRecheck: newLoopQuotaRechecker(hostMonitor),
+				UnknownLimit: func(cli, output string) { tuiwatch.Shared().Record(cli, "limit", output) },
+				AutoResume:   true,
+			}); mgrErr != nil {
+				logrus.WithError(mgrErr).Warn("loops unavailable")
+			} else {
+				loopsMgr = mgr
+				loopsHandler = loops.NewHandler(mgr)
+				tuiwatch.Shared().OnChange(func(cli, previous, current string) { mgr.InvalidateModels(cli) })
+				defer loopsMgr.Shutdown()
+			}
+		}
+	}
+	// Autonomous loops: agents propose, Atlas checks, another family reviews, the
+	// user merges (TMUXATLAS_AUTOLOOP=off disables them).
+	var autoloopHandler *autoloop.Handler
+	if loopsHandler != nil && autoloop.EnabledFromEnv() {
+		if dataDir, dirErr := paths.DataDir(); dirErr == nil {
+			if mgr, mgrErr := autoloop.NewManager(filepath.Join(dataDir, "autoloop"), autoloop.Options{
+				Notify:  newLoopNotifier(opts),
+				Changed: announcer.Hook(live.TopicAutoloop),
+				// The account launcher's profiles: a Claude agent moves to another Claude
+				// account, with its conversation, when its own is exhausted.
+				Persons: func(cli string) []string { return aiaccounts.ReadStore(aiaccounts.DefaultRoot()).People(cli) },
+				// Never the account of another person: only the owner's, and those assigned to nobody.
+				OwnerPersons: func(owner string) (func(person string) bool, error) { return cliPersonsOfOwner(opts, owner) },
+				ConfigDir: func(cli, person string) string {
+					store := aiaccounts.ReadStore(aiaccounts.DefaultRoot())
+					p, ok := store.ForPerson(cli, person, nil)
+					if !ok {
+						return ""
+					}
+					dir, err := store.Dir(p)
+					if err != nil {
+						return ""
+					}
+					return filepath.Join(dir, "config")
+				},
+			}); mgrErr != nil {
+				logrus.WithError(mgrErr).Warn("autonomous loops unavailable")
+			} else {
+				autoloopHandler = autoloop.NewHandler(mgr)
+				defer mgr.Shutdown()
+			}
+		}
+	}
+	// CLI watch: versions of claude, codex and agy, and their unknown screens.
+	if opts.Role != "hub" {
+		notifyUpdate := newLoopNotifier(opts)
+		cliLabels := map[string]string{"claude": "Claude Code", "codex": "Codex", "agy": "Antigravity"}
+		monitor.SetUnreadableQuotaHandler(func(cli, content string) { tuiwatch.Shared().Record(cli, "quota", content) })
+		tuiwatch.Shared().OnChange(func(cli, previous, current string) {
+			logrus.WithFields(logrus.Fields{"cli": cli, "from": previous, "to": current}).Info("CLI version changed")
+			if previous != "" && hostMonitor != nil {
+				// Read every quota again at once: a reader the update broke
+				// shows up now, not at the next idle refresh.
+				go hostMonitor.TriggerRefresh(ctx)
+			}
+			if previous == "" || notifyUpdate == nil {
+				return
+			}
+			go notifyUpdate(cliLabels[cli]+" mis à jour : "+previous+" → "+current,
+				"Atlas surveille son écran : ce qu'il ne reconnaît pas apparaît dans Agents, Veille des CLI.")
+		})
+		tuiwatch.Shared().OnSave(announcer.Hook(live.TopicTUIWatch))
+		go tuiwatch.Shared().Run(ctx)
+	}
+	publicRouter.Use(fileBodyLimit(fileExplorer))
+	accountPolicy := newAccountPolicy(opts)
+	if actionRouter != nil {
+		accountPolicy.router = actionRouter
+	}
+	dockerUI := newDockerUI(opts, actionRouter, accountPolicy)
+	if opts.AccountsAuth != nil {
+		go accountPolicy.watchOwnership(ctx)
+	}
+	sudoService := newSudoService(opts)
+	if sudoService != nil {
+		go sudoService.Run(ctx)
+		if opts.PeerHandler != nil {
+			opts.PeerHandler.SetSudoHub(sudoService)
+		}
+	}
 
 	// API routes
 	publicRouter.Route("/api", func(r chi.Router) {
 		// Public auth endpoints (no middleware)
-		r.Get("/auth/status", auth.StatusHandler(opts.AuthEnabled, opts.PasskeyManager))
-		if opts.AuthEnabled {
+		if opts.AccountsAuth != nil {
+			r.Get("/auth/status", opts.AccountsAuth.Status)
+			r.With(admissionMiddleware(ingressPolicy, ingress.CategoryWebAuthn), originMiddleware,
+				httpguard.BodyReadDeadline(15*time.Second), httpguard.JSONBody(httpguard.WebAuthnLimit)).
+				Post("/auth/login", opts.AccountsAuth.Login)
+			r.With(opts.AccountsAuth.Middleware, originMiddleware, auth.CSRFMiddleware(opts.SessionMgr)).
+				Post("/auth/logout", opts.AccountsAuth.Logout)
+		} else {
+			r.Get("/auth/status", auth.StatusHandler(opts.AuthEnabled, opts.PasskeyManager))
+		}
+		if opts.AuthEnabled && opts.AccountsAuth == nil {
 			preSessionJSON := []func(http.Handler) http.Handler{
 				admissionMiddleware(ingressPolicy, ingress.CategoryWebAuthn),
 				originMiddleware,
@@ -337,10 +545,68 @@ func Run(ctx context.Context, opts *Options) error {
 			})
 		})
 
+		// Containers view — live Docker Engine API, admin only (pkg/dockerui).
+		// Its routes carry their own authentication (see dockerRouters).
+		dockerUI.Register(dockerRouters(r, opts, originMiddleware))
+
+		// Secrets vault — encrypted application variables, admin only
+		// (pkg/secrets). Same routers: a passphrase check or a restart must
+		// not hold the account policy's lock.
+		newSecretsHandler(opts, dockerUI).Register(dockerRouters(r, opts, originMiddleware))
+
+		// Database backups of the containers, admin only (pkg/dbbackup).
+		dbBackups.start(ctx, opts, dockerUI).Register(dockerRouters(r, opts, originMiddleware))
+
+		// Application deployment — git fast-forward, compose build and up,
+		// rollback, admin only and off by default (pkg/deploy).
+		newDeployHandler(opts, dockerUI).Register(dockerRouters(r, opts, originMiddleware))
+
 		// Protected API routes
 		r.Group(func(r chi.Router) {
 			mutations := r
-			if opts.AuthEnabled {
+			if opts.AccountsAuth != nil {
+				r.Use(opts.AccountsAuth.Middleware)
+				r.Use(accountPolicy.Middleware)
+				mutations = r.With(originMiddleware, auth.CSRFMiddleware(opts.SessionMgr))
+				mutations.With(httpguard.BodyReadDeadline(10*time.Second), httpguard.JSONBody(httpguard.SmallJSONLimit)).
+					Post("/auth/change-password", opts.AccountsAuth.ChangePassword)
+				r.Get("/accounts/directory", func(w http.ResponseWriter, r *http.Request) {
+					handleAccountDirectory(w, opts)
+				})
+				r.With(accountAdminOnly).Get("/admin/users", func(w http.ResponseWriter, r *http.Request) {
+					handleAdminUsers(w, r, opts)
+				})
+				mutations.With(accountAdminOnly, httpguard.BodyReadDeadline(10*time.Second), httpguard.JSONBody(httpguard.SmallJSONLimit)).Post("/admin/users", func(w http.ResponseWriter, r *http.Request) {
+					handleAdminUsers(w, r, opts)
+				})
+				mutations.With(accountAdminOnly, httpguard.BodyReadDeadline(10*time.Second), httpguard.JSONBody(httpguard.SmallJSONLimit)).Patch("/admin/users/{id}", func(w http.ResponseWriter, r *http.Request) {
+					handleAdminUserUpdate(w, r, opts)
+				})
+				mutations.With(accountAdminOnly).Delete("/admin/users/{id}", func(w http.ResponseWriter, r *http.Request) {
+					handleAdminUserDelete(w, r, opts, actionRouter)
+				})
+				r.With(accountAdminOnly).Get("/admin/cli-assignments", func(w http.ResponseWriter, r *http.Request) {
+					handleAdminCLIAssignments(w, r, opts)
+				})
+				mutations.With(accountAdminOnly, httpguard.BodyReadDeadline(10*time.Second), httpguard.JSONBody(httpguard.SmallJSONLimit)).Put("/admin/cli-assignments", func(w http.ResponseWriter, r *http.Request) {
+					handleAdminCLIAssignments(w, r, opts)
+				})
+				r.With(accountAdminOnly).Get("/admin/sessions", func(w http.ResponseWriter, r *http.Request) {
+					snapshot, err := coordinator.Snapshot(r.Context())
+					if err != nil {
+						http.Error(w, "état indisponible", http.StatusServiceUnavailable)
+						return
+					}
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(snapshot.State.SessionViews())
+				})
+				for _, operation := range []string{"claim", "release"} {
+					operation := operation
+					mutations.With(httpguard.BodyReadDeadline(10*time.Second), httpguard.JSONBody(httpguard.SmallJSONLimit)).Post("/session/"+operation, func(w http.ResponseWriter, r *http.Request) {
+						handleAccountOwnership(w, r, opts, actionRouter, accountPolicy, operation)
+					})
+				}
+			} else if opts.AuthEnabled {
 				r.Use(auth.Middleware(opts.SessionMgr, opts.SecureCookies))
 				r.Get("/auth/passkeys", opts.PasskeyManager.ListHandler())
 				mutations = r.With(originMiddleware, auth.CSRFMiddleware(opts.SessionMgr))
@@ -352,6 +618,11 @@ func Run(ctx context.Context, opts *Options) error {
 			}
 
 			// Agent status — check which agents are installed/configured
+			if opts.AccountsAuth != nil {
+				r.Get("/peers", func(w http.ResponseWriter, r *http.Request) {
+					http.NotFound(w, r)
+				})
+			}
 			r.Get("/agent-status", func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
 				if opts.Role == "hub" {
@@ -371,8 +642,14 @@ func Run(ctx context.Context, opts *Options) error {
 					return
 				}
 				w.Header().Set("Content-Type", "application/json")
+				if identity, ok := auth.AccountFromContext(r.Context()); ok && identity.User.Role == "user" {
+					json.NewEncoder(w).Encode(accountPolicy.verifiedProjection(snapshot.State).AccountSessionViews(identity.User.ID))
+					return
+				}
 				json.NewEncoder(w).Encode(snapshot.State.SessionViews())
 			})
+
+			r.Get("/hosts/trust", handleHostTrust(opts, accountPolicy))
 
 			r.Get("/hosts", func(w http.ResponseWriter, r *http.Request) {
 				snapshot, err := coordinator.Snapshot(r.Context())
@@ -381,6 +658,10 @@ func Run(ctx context.Context, opts *Options) error {
 					return
 				}
 				w.Header().Set("Content-Type", "application/json")
+				if identity, ok := auth.AccountFromContext(r.Context()); ok && identity.User.Role == "user" {
+					json.NewEncoder(w).Encode(accountPolicy.verifiedProjection(snapshot.State).AccountHostViews(identity.User.ID))
+					return
+				}
 				json.NewEncoder(w).Encode(snapshot.State.HostViews())
 			})
 
@@ -392,12 +673,34 @@ func Run(ctx context.Context, opts *Options) error {
 				handleSessionRename(w, r, actionRouter, opts)
 			})
 
+			mutations.With(httpguard.BodyReadDeadline(10*time.Second), httpguard.JSONBody(httpguard.SmallJSONLimit)).Post("/session/kill", func(w http.ResponseWriter, r *http.Request) {
+				handleSessionKill(w, r, actionRouter, opts)
+			})
+
 			mutations.With(httpguard.BodyReadDeadline(10*time.Second), httpguard.JSONBody(httpguard.SmallJSONLimit)).Post("/session/select-window", func(w http.ResponseWriter, r *http.Request) {
 				handleSessionSelectWindow(w, r, actionRouter)
 			})
 
 			mutations.With(httpguard.BodyReadDeadline(10*time.Second), httpguard.JSONBody(httpguard.SmallJSONLimit)).Post("/session/select-pane", func(w http.ResponseWriter, r *http.Request) {
 				handleSessionSelectPane(w, r, actionRouter)
+			})
+
+			mutations.With(httpguard.BodyReadDeadline(10*time.Second), httpguard.JSONBody(httpguard.SmallJSONLimit)).Post("/session/reply", func(w http.ResponseWriter, r *http.Request) {
+				handleSessionReply(w, r, actionRouter)
+			})
+			r.Get("/session/switch", func(w http.ResponseWriter, r *http.Request) {
+				handleConversationSwitch(w, r, actionRouter, opts)
+			})
+			mutations.With(httpguard.BodyReadDeadline(10*time.Second), httpguard.JSONBody(httpguard.SmallJSONLimit)).Post("/session/switch", func(w http.ResponseWriter, r *http.Request) {
+				handleConversationSwitch(w, r, actionRouter, opts)
+			})
+
+			r.Get("/session/preview", func(w http.ResponseWriter, r *http.Request) {
+				handleSessionPreview(w, r, actionRouter)
+			})
+
+			r.Get("/session/directories", func(w http.ResponseWriter, r *http.Request) {
+				handleSessionDirectories(w, r, actionRouter)
 			})
 
 			// Tool event query/management (auth-protected)
@@ -408,7 +711,11 @@ func Run(ctx context.Context, opts *Options) error {
 					http.Error(w, err.Error(), http.StatusServiceUnavailable)
 					return
 				}
-				events := snapshot.State.ToolEventViews()
+				projection := snapshot.State
+				if identity, ok := auth.AccountFromContext(r.Context()); ok && identity.User.Role == "user" {
+					projection = accountPolicy.verifiedProjection(projection).OwnedBy(identity.User.ID)
+				}
+				events := projection.ToolEventViews()
 				if session != "" {
 					filtered := events[:0]
 					for _, event := range events {
@@ -437,6 +744,7 @@ func Run(ctx context.Context, opts *Options) error {
 			mutations.With(httpguard.BodyReadDeadline(10*time.Second), httpguard.JSONBody(httpguard.SmallJSONLimit)).Delete("/tool-event", func(w http.ResponseWriter, r *http.Request) {
 				var req struct {
 					Host    string `json:"host"`
+					HostID  string `json:"host_id"`
 					Session string `json:"session"`
 					Window  int    `json:"window"`
 					Pane    string `json:"pane"`
@@ -444,6 +752,13 @@ func Run(ctx context.Context, opts *Options) error {
 				if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Session == "" {
 					http.Error(w, "session is required", http.StatusBadRequest)
 					return
+				}
+				if req.Host != "" && req.HostID != "" && req.Host != req.HostID {
+					http.Error(w, "cibles contradictoires", http.StatusBadRequest)
+					return
+				}
+				if req.Host == "" {
+					req.Host = req.HostID
 				}
 				if opts.Tracker != nil {
 					opts.Tracker.Clear(req.Host, req.Session, req.Window, req.Pane)
@@ -455,6 +770,253 @@ func Run(ctx context.Context, opts *Options) error {
 					return
 				}
 				w.WriteHeader(http.StatusNoContent)
+			})
+
+			// File explorer — browse, edit, preview and transfer files on this host.
+			// Account users never reach these routes: they are admin-only.
+			if fileExplorer != nil {
+				fileMutations := mutations
+				if opts.AccountsAuth == nil && !opts.AuthEnabled {
+					fileMutations = r.With(originMiddleware)
+				}
+				r.Get("/files/list", fileExplorer.List)
+				r.Get("/files/content", fileExplorer.Read)
+				r.Get("/files/raw", fileExplorer.Raw)
+				r.Get("/files/archive", fileExplorer.Archive)
+				r.Get("/files/pane-dir", func(w http.ResponseWriter, r *http.Request) {
+					handlePaneDir(w, r, opts.Client)
+				})
+				fileMutations.With(httpguard.BodyReadDeadline(60*time.Second)).Put("/files/content", fileExplorer.Write)
+				fileMutations.Post("/files/upload", fileExplorer.Upload)
+				smallFileJSON := fileMutations.With(httpguard.BodyReadDeadline(10*time.Second), httpguard.JSONBody(httpguard.SmallJSONLimit))
+				smallFileJSON.Post("/files/mkdir", fileExplorer.Mkdir)
+				smallFileJSON.Post("/files/create", fileExplorer.Create)
+				smallFileJSON.Post("/files/rename", fileExplorer.Rename)
+				smallFileJSON.Post("/files/delete", fileExplorer.Delete)
+			}
+
+			// Improvement loops & quick chats (claude, codex, agy)
+			if loopsHandler != nil {
+				loopMutations := mutations
+				if opts.AccountsAuth == nil && !opts.AuthEnabled {
+					loopMutations = r.With(originMiddleware)
+				}
+				r.Get("/loops", loopsHandler.List)
+				r.Get("/loops/meta", loopsHandler.Meta)
+				r.Get("/loops/logs", loopsHandler.Logs)
+				r.Get("/loops/proposal-diff", loopsHandler.ProposalDiff)
+				r.Get("/loops/models", loopsHandler.Models)
+				loopJSON := loopMutations.With(httpguard.BodyReadDeadline(15*time.Second), httpguard.JSONBody(64<<10))
+				loopJSON.Post("/loops/create", loopsHandler.Create)
+				loopJSON.Post("/loops/update", loopsHandler.Update)
+				loopJSON.Post("/loops/instruction", loopsHandler.Instruction)
+				loopJSON.Post("/loops/review", loopsHandler.Review)
+				loopJSON.Post("/loops/plan", loopsHandler.Plan)
+				loopJSON.Post("/loops/delete", loopsHandler.Delete)
+				loopJSON.Post("/loops/start", loopsHandler.Start)
+				loopJSON.Post("/loops/pause", loopsHandler.Pause)
+				loopJSON.Post("/loops/stop", loopsHandler.Stop)
+				loopJSON.Post("/loops/worker", loopsHandler.WorkerAction)
+				loopJSON.Post("/loops/chat", loopsHandler.Chat)
+				loopJSON.Post("/loops/proposal", loopsHandler.ProposalAction)
+				loopJSON.Post("/loops/proposal-settings", loopsHandler.ProposalSettings)
+				loopJSON.Post("/loops/account-login", loopsHandler.AccountLogin)
+				loopJSON.Post("/loops/deliver", loopsHandler.Deliver)
+				if autoloopHandler != nil {
+					r.Get("/autoloop", autoloopHandler.List)
+					r.Get("/autoloop/diff", autoloopHandler.Diff)
+					r.Get("/autoloop/projects", autoloopHandler.Projects)
+					r.Get("/autoloop/experts", autoloopHandler.Experts)
+					r.Get("/autoloop/journal", autoloopHandler.Journal)
+					r.Get("/autoloop/notes", autoloopHandler.Notes)
+					loopJSON.Post("/autoloop/plan", autoloopHandler.Plan)
+					loopJSON.Post("/autoloop/preview", autoloopHandler.Preview)
+					loopJSON.Post("/autoloop/projects", autoloopHandler.ProjectPath)
+					loopJSON.Post("/autoloop/create", autoloopHandler.Create)
+					loopJSON.Post("/autoloop/update", autoloopHandler.Update)
+					loopJSON.Post("/autoloop/delete", autoloopHandler.Delete)
+					loopJSON.Post("/autoloop/start", autoloopHandler.Start)
+					loopJSON.Post("/autoloop/stop", autoloopHandler.Stop)
+					loopJSON.Post("/autoloop/project", autoloopHandler.Project)
+					loopJSON.Post("/autoloop/agent", autoloopHandler.Agent)
+					loopJSON.Post("/autoloop/task", autoloopHandler.Task)
+					loopJSON.Post("/autoloop/merge-all", autoloopHandler.MergeAll)
+				}
+			}
+
+			// CLI screen watch: versions and screens no reader understands (admin).
+			r.Get("/tui-watch", func(w http.ResponseWriter, r *http.Request) {
+				writeTUIWatch(w, tuiwatch.Shared().Snapshot())
+			})
+			r.Get("/tui-watch/sample", func(w http.ResponseWriter, r *http.Request) {
+				sample, text, fixture, err := tuiwatch.Shared().SampleText(r.URL.Query().Get("id"))
+				if err != nil {
+					http.Error(w, err.Error(), http.StatusNotFound)
+					return
+				}
+				writeTUIWatch(w, map[string]any{"sample": sample, "text": text, "fixture": fixture})
+			})
+			mutations.With(httpguard.BodyReadDeadline(10*time.Second), httpguard.JSONBody(httpguard.SmallJSONLimit)).Post("/tui-watch/delete", func(w http.ResponseWriter, r *http.Request) {
+				var req struct {
+					ID  string `json:"id"`
+					All bool   `json:"all"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil || (req.ID == "" && !req.All) {
+					http.Error(w, "écran requis", http.StatusBadRequest)
+					return
+				}
+				tuiwatch.Shared().Delete(req.ID)
+				writeTUIWatch(w, tuiwatch.Shared().Snapshot())
+			})
+
+			// Voice status — whether the browser microphone can be used on this host
+			r.Get("/voice", func(w http.ResponseWriter, r *http.Request) {
+				status := voiceStatus(r, opts, browserMic, r.URL.Query().Get("host"))
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Cache-Control", "no-store")
+				json.NewEncoder(w).Encode(status)
+			})
+
+			// Monitor endpoint — host observability (series + inventories)
+			r.Get("/monitor", func(w http.ResponseWriter, r *http.Request) {
+				if hostMonitor == nil {
+					http.Error(w, "monitoring unavailable on this role", http.StatusNotFound)
+					return
+				}
+				if r.URL.Query().Get("refresh") == "1" {
+					hostMonitor.TriggerRefresh(r.Context())
+				}
+				rangeSec := monitorRange(r.URL.Query().Get("range"))
+				after, _ := strconv.ParseInt(r.URL.Query().Get("after"), 10, 64)
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Cache-Control", "no-store")
+				snapshot := hostMonitor.Snapshot(rangeSec, after)
+				annotateCLIOwners(&snapshot, opts)
+				json.NewEncoder(w).Encode(snapshot)
+			})
+
+			r.Get("/monitor/storage", func(w http.ResponseWriter, r *http.Request) {
+				if identity, ok := auth.AccountFromContext(r.Context()); ok && identity.User.Role != "admin" {
+					http.Error(w, "accès interdit", http.StatusForbidden)
+					return
+				}
+				if hostMonitor == nil {
+					http.Error(w, "monitoring unavailable on this role", http.StatusNotFound)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Cache-Control", "no-store")
+				_ = json.NewEncoder(w).Encode(storageInventory.Snapshot(ctx, r.URL.Query().Get("refresh") == "1"))
+			})
+
+			r.Get("/cli-quotas", func(w http.ResponseWriter, r *http.Request) {
+				if hostMonitor == nil {
+					http.Error(w, "monitoring unavailable on this role", http.StatusNotFound)
+					return
+				}
+				if r.URL.Query().Get("refresh") == "1" {
+					hostMonitor.TriggerRefresh(r.Context())
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Cache-Control", "no-store")
+				snapshot := hostMonitor.Snapshot(3600, 0)
+				annotateCLIOwners(&snapshot, opts)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"cli_accounts": snapshot.CLIAccounts,
+					"cli_users":    snapshot.CLIUsers,
+					"collected_at": snapshot.CollectedAt,
+				})
+			})
+
+			// Agent teams — the sub-agents of the Claude Code sessions running under
+			// the hub account (pkg/agentteams). Admin only in accounts mode: the
+			// lines quote commands and file names from every session.
+			r.Get("/agent-teams", func(w http.ResponseWriter, r *http.Request) {
+				if identity, ok := auth.AccountFromContext(r.Context()); ok && identity.User.Role != "admin" {
+					http.Error(w, "accès interdit", http.StatusForbidden)
+					return
+				}
+				if agentTeams == nil {
+					http.Error(w, "équipes d'agents indisponibles", http.StatusServiceUnavailable)
+					return
+				}
+				teams, err := agentTeams.Teams()
+				if err != nil {
+					http.Error(w, "lecture des équipes d'agents impossible", http.StatusInternalServerError)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Cache-Control", "no-store")
+				json.NewEncoder(w).Encode(map[string]any{"teams": teams})
+			})
+			// The same teams reduced to counts and the unfinished agents, for the
+			// session lists that poll it. Same access rule as above.
+			r.Get("/agent-teams/summary", func(w http.ResponseWriter, r *http.Request) {
+				if identity, ok := auth.AccountFromContext(r.Context()); ok && identity.User.Role != "admin" {
+					http.Error(w, "accès interdit", http.StatusForbidden)
+					return
+				}
+				if agentTeams == nil {
+					http.Error(w, "équipes d'agents indisponibles", http.StatusServiceUnavailable)
+					return
+				}
+				sessions, err := agentTeams.Summary()
+				if err != nil {
+					http.Error(w, "lecture des équipes d'agents impossible", http.StatusInternalServerError)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Cache-Control", "no-store")
+				json.NewEncoder(w).Encode(map[string]any{"sessions": sessions})
+			})
+
+			// Ops endpoint — containers, backups and security audit, admin
+			// only. The account policy already refuses it to "user" accounts;
+			// the handler checks again so a future allow-list change cannot
+			// expose it.
+			r.Get("/ops", func(w http.ResponseWriter, r *http.Request) {
+				if identity, ok := auth.AccountFromContext(r.Context()); ok && identity.User.Role != "admin" {
+					http.Error(w, "accès interdit", http.StatusForbidden)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Cache-Control", "no-store")
+				body := struct {
+					ops.Response
+					Notifications *ops.EngineView `json:"notifications,omitempty"`
+				}{Response: ops.Response{Alerts: []ops.Alert{}}}
+				if opsMonitor != nil {
+					body.Response = opsMonitor.Snapshot()
+				}
+				if alertEngine != nil {
+					view := alertEngine.View()
+					body.Notifications = &view
+				}
+				_ = json.NewEncoder(w).Encode(body)
+			})
+			// Sends a test notification to every channel (admin only, at most
+			// one every 30 s). Nothing in the request is used.
+			mutations.Post("/ops/notifications/test", func(w http.ResponseWriter, r *http.Request) {
+				if identity, ok := auth.AccountFromContext(r.Context()); ok && identity.User.Role != "admin" {
+					http.Error(w, "accès interdit", http.StatusForbidden)
+					return
+				}
+				if alertEngine == nil {
+					http.Error(w, "notifications indisponibles : ni TMUXATLAS_OPS_DIR ni monitoring", http.StatusServiceUnavailable)
+					return
+				}
+				now := time.Now().Unix()
+				if last := lastNotificationTest.Load(); now-last < 30 || !lastNotificationTest.CompareAndSwap(last, now) {
+					http.Error(w, "un test vient d'être envoyé, réessaie dans 30 s", http.StatusTooManyRequests)
+					return
+				}
+				errs, err := alertEngine.Test(r.Context())
+				if err != nil {
+					http.Error(w, err.Error(), http.StatusServiceUnavailable)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{"channels": alertEngine.Notifiers(), "errors": errs})
 			})
 
 			// Stats endpoint — aggregate overview data
@@ -473,7 +1035,7 @@ func Run(ctx context.Context, opts *Options) error {
 				}
 
 				agentCommands := map[string]bool{
-					"claude": true, "codex": true, "copilot": true, "opencode": true,
+					"claude": true, "codex": true, "copilot": true, "opencode": true, "agy": true,
 				}
 				totalWindows := 0
 				attachedSessions := 0
@@ -496,8 +1058,8 @@ func Run(ctx context.Context, opts *Options) error {
 					}
 				}
 				// Also include panes detected via process tree inspection
-				if opts.Detector != nil {
-					for paneID := range opts.Detector.DetectedPanes() {
+				if opts.Watcher != nil {
+					for paneID := range opts.Watcher.DetectedPanes() {
 						agentEventPanes[paneID] = true
 					}
 				}
@@ -507,10 +1069,13 @@ func Run(ctx context.Context, opts *Options) error {
 						agentPanes++
 					}
 				}
+				activeAgents := 0
 				waitingAgents := 0
 				errorAgents := 0
 				for _, evt := range toolEvents {
 					switch evt.Status {
+					case "active":
+						activeAgents++
 					case "waiting":
 						waitingAgents++
 					case "error":
@@ -532,7 +1097,7 @@ func Run(ctx context.Context, opts *Options) error {
 					"panes":       len(allPanes),
 					"agent_panes": agentPanes,
 					"agents": map[string]int{
-						"active":  agentPanes,
+						"active":  activeAgents,
 						"waiting": waitingAgents,
 						"error":   errorAgents,
 					},
@@ -552,7 +1117,11 @@ func Run(ctx context.Context, opts *Options) error {
 					http.Error(w, err.Error(), http.StatusServiceUnavailable)
 					return
 				}
-				snapshots := snapshot.State.ActivityViews()
+				projection := snapshot.State
+				if identity, ok := auth.AccountFromContext(r.Context()); ok && identity.User.Role == "user" {
+					projection = accountPolicy.verifiedProjection(projection).OwnedBy(identity.User.ID)
+				}
+				snapshots := projection.ActivityViews()
 				w.Header().Set("Content-Type", "application/json")
 				if session != "" {
 					for _, activitySnapshot := range snapshots {
@@ -623,6 +1192,9 @@ func Run(ctx context.Context, opts *Options) error {
 				} else {
 					prefs = preferences.Default()
 				}
+				if identity, ok := auth.AccountFromContext(r.Context()); ok && identity.User.Role == "user" {
+					prefs = preferences.Default()
+				}
 				w.Header().Set("Content-Type", "application/json")
 				json.NewEncoder(w).Encode(prefs)
 			})
@@ -666,12 +1238,27 @@ func Run(ctx context.Context, opts *Options) error {
 					"expires_at": code.ExpiresAt,
 				})
 			})
+
+			// Sudo terminal: administrators only (see docs/sudo-terminal.md).
+			if sudoService != nil {
+				sudoService.registerSudoAPI(r, mutations.With(
+					httpguard.BodyReadDeadline(10*time.Second), httpguard.JSONBody(httpguard.SmallJSONLimit),
+				))
+			}
 		})
+		if opts.AccountsAuth != nil {
+			r.With(opts.AccountsAuth.Middleware, accountPolicy.Middleware).Handle("/*", http.NotFoundHandler())
+		}
 	})
 
 	// WebSocket routes (protected by auth if enabled)
 	hub := ws.NewHub(opts.StateMgr, opts.Tracker)
 	hub.SetCoordinator(coordinator)
+	if opts.AccountsAuth != nil {
+		hub.SetAccountProjection(func(projection state.Projection, accountID string) state.AccountProjection {
+			return accountPolicy.verifiedProjection(projection).ForAccount(accountID)
+		})
+	}
 	if opts.ActivityTracker != nil {
 		var peerActivity ws.ActivitySource
 		localHostID := ""
@@ -687,12 +1274,29 @@ func Run(ctx context.Context, opts *Options) error {
 	var ptyHandler *ws.PTYTerminalHandler
 	if opts.Client != nil {
 		ptyHandler = ws.NewPTYTerminalHandler(opts.Client.TmuxPath(), opts.ActivityTracker)
+		if browserMic != nil {
+			ptyHandler.OnSessionUse = browserMic.UseSession
+			ptyHandler.StartDictation = startDictation(ctx, opts.Client.TmuxPath(), browserMic)
+		}
 	}
 
 	if opts.AuthEnabled {
 		authMw := auth.Middleware(opts.SessionMgr, opts.SecureCookies)
-		publicRouter.With(authMw, originMiddleware, admissionMiddleware(ingressPolicy, ingress.CategoryWSTerminal)).Get("/ws/events", hub.HandleEvents)
-		publicRouter.With(authMw, originMiddleware, admissionMiddleware(ingressPolicy, ingress.CategoryWSTerminal)).Get("/ws/session", func(w http.ResponseWriter, req *http.Request) {
+		if opts.AccountsAuth != nil {
+			authMw = opts.AccountsAuth.Middleware
+		}
+		accountGuard := func(next http.Handler) http.Handler { return next }
+		if opts.AccountsAuth != nil {
+			accountGuard = accountPolicy.Middleware
+		}
+		publicRouter.With(authMw, accountGuard, originMiddleware, admissionMiddleware(ingressPolicy, ingress.CategoryWSTerminal)).Get("/ws/events", hub.HandleEvents)
+		if sudoService != nil {
+			// originMiddleware requires an exact Origin: unlike CheckSameOrigin,
+			// a missing header is refused.
+			publicRouter.With(authMw, accountGuard, originMiddleware, admissionMiddleware(ingressPolicy, ingress.CategoryWSTerminal)).Get("/ws/sudo", sudoService.HandleTerminal)
+		}
+		publicRouter.With(authMw, accountGuard, originMiddleware, admissionMiddleware(ingressPolicy, ingress.CategoryWSTerminal)).Get("/ws/mic", micHandler(opts, browserMic, micRelay))
+		publicRouter.With(authMw, accountGuard, originMiddleware, admissionMiddleware(ingressPolicy, ingress.CategoryWSTerminal)).Get("/ws/session", func(w http.ResponseWriter, req *http.Request) {
 			hostID := req.URL.Query().Get("host")
 			if opts.PeerMgr == nil || hostID == "" || !opts.PeerMgr.HasHost(hostID) {
 				http.Error(w, "explicit known host is required", http.StatusBadRequest)
@@ -710,6 +1314,7 @@ func Run(ctx context.Context, opts *Options) error {
 		})
 	} else {
 		publicRouter.With(originMiddleware, admissionMiddleware(ingressPolicy, ingress.CategoryWSTerminal)).Get("/ws/events", hub.HandleEvents)
+		publicRouter.With(originMiddleware, admissionMiddleware(ingressPolicy, ingress.CategoryWSTerminal)).Get("/ws/mic", micHandler(opts, browserMic, micRelay))
 		publicRouter.With(originMiddleware, admissionMiddleware(ingressPolicy, ingress.CategoryWSTerminal)).Get("/ws/session", func(w http.ResponseWriter, req *http.Request) {
 			hostID := req.URL.Query().Get("host")
 			if opts.PeerMgr == nil || hostID == "" || !opts.PeerMgr.HasHost(hostID) {
@@ -740,6 +1345,9 @@ func Run(ctx context.Context, opts *Options) error {
 	if opts.PTYRelay != nil {
 		publicRouter.With(admissionMiddleware(ingressPolicy, ingress.CategoryWSPeerPTY)).Get("/ws/peer-pty", opts.PTYRelay.HandlePeerPTY)
 	}
+	if opts.PeerHandler != nil {
+		publicRouter.With(admissionMiddleware(ingressPolicy, ingress.CategoryWSPeerPTY)).Get("/ws/peer-mic", micRelay.HandlePeerMic)
+	}
 
 	// Serve embedded frontend
 	sub, err := fs.Sub(frontendFS, "dist")
@@ -747,6 +1355,9 @@ func Run(ctx context.Context, opts *Options) error {
 		return fmt.Errorf("frontend fs: %w", err)
 	}
 	publicRouter.Get("/*", frontendHandler(sub).ServeHTTP)
+	if opts.routerObserver != nil {
+		opts.routerObserver(publicRouter)
+	}
 
 	publicServer := &http.Server{
 		Handler:           publicRouter,
@@ -802,8 +1413,15 @@ func Run(ctx context.Context, opts *Options) error {
 		if opts.Deployment != "" {
 			health.Deployment = opts.Deployment
 		}
+		localRouter := newLocalRouter(opts.Tracker, opts.PeerMgr, opts.PairingMgr, opts.PasskeyManager, health)
+		if sudoService != nil {
+			registerSudoLocalRoutes(localRouter, sudoService.LocalBroker())
+		}
+		if loopsMgr != nil {
+			registerLoopsLocalRoutes(localRouter, loopsMgr)
+		}
 		localServer := &http.Server{
-			Handler:           newLocalRouter(opts.Tracker, opts.PeerMgr, opts.PairingMgr, opts.PasskeyManager, health),
+			Handler:           localRouter,
 			ReadHeaderTimeout: 5 * time.Second,
 		}
 		go func() {
@@ -841,4 +1459,117 @@ func Run(ctx context.Context, opts *Options) error {
 	}
 
 	return nil
+}
+
+// monitorEnabled reads TMUXATLAS_MONITOR. Monitoring stays on unless explicitly
+// disabled, since it runs commands such as apt, systemctl and journalctl.
+func monitorEnabled(value string) bool {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "off", "false", "0", "no":
+		return false
+	default:
+		return true
+	}
+}
+
+// monitorRange maps the UI range selector to seconds (default one hour).
+func monitorRange(value string) int64 {
+	switch value {
+	case "15m":
+		return 15 * 60
+	case "6h":
+		return 6 * 3600
+	case "24h":
+		return 24 * 3600
+	default:
+		return 3600
+	}
+}
+
+// monitorURLs parses TMUXATLAS_MONITOR_URLS (comma or space separated).
+func monitorURLs(value string) []string {
+	var urls []string
+	for _, field := range strings.FieldsFunc(value, func(r rune) bool { return r == ',' || r == ' ' }) {
+		if strings.HasPrefix(field, "http://") || strings.HasPrefix(field, "https://") {
+			urls = append(urls, field)
+		}
+	}
+	return urls
+}
+
+var paneIDPattern = regexp.MustCompile(`^%[0-9]+$`)
+
+// handlePaneDir returns the working directory of a local tmux pane, so the
+// explorer of a session opens where its shell is.
+func handlePaneDir(w http.ResponseWriter, r *http.Request, client *tmux.Client) {
+	pane := r.URL.Query().Get("pane")
+	if !paneIDPattern.MatchString(pane) {
+		http.Error(w, "pane invalide", http.StatusBadRequest)
+		return
+	}
+	if client == nil {
+		http.Error(w, "tmux indisponible sur cet hôte", http.StatusNotFound)
+		return
+	}
+	out, err := client.Exec("display-message", "-p", "-t", pane, "#{pane_current_path}")
+	path := strings.TrimSpace(out)
+	if err != nil || path == "" {
+		http.Error(w, "pane introuvable", http.StatusNotFound)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	_ = json.NewEncoder(w).Encode(map[string]string{"path": path})
+}
+
+// fileBodyLimit applies the global body limit, except for the explorer routes
+// that carry whole files: saving a text file and uploading.
+func fileBodyLimit(explorer *files.Handler) func(http.Handler) http.Handler {
+	global := httpguard.GlobalBodyLimitMiddleware(httpguard.GlobalBodyLimit)
+	if explorer == nil {
+		return global
+	}
+	save := httpguard.GlobalBodyLimitMiddleware(files.MaxEditSize + 1)
+	upload := httpguard.GlobalBodyLimitMiddleware(explorer.UploadLimit())
+	return func(next http.Handler) http.Handler {
+		globalNext, saveNext, uploadNext := global(next), save(next), upload(next)
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodPut && strings.TrimSuffix(r.URL.Path, "/") == "/api/files/content":
+				saveNext.ServeHTTP(w, r)
+			case r.Method == http.MethodPost && strings.TrimSuffix(r.URL.Path, "/") == "/api/files/upload":
+				uploadNext.ServeHTTP(w, r)
+			default:
+				globalNext.ServeHTTP(w, r)
+			}
+		})
+	}
+}
+
+// startDictation lends Claude's dictation to Terminals whose agent has none,
+// through hidden sessions that live as long as this server.
+func startDictation(ctx context.Context, tmuxPath string, mic *voice.Mic) func(context.Context, string, string, func(string)) (ws.DictationTake, error) {
+	dir, err := paths.DataDir()
+	if err != nil {
+		logrus.WithError(err).Warn("dictation relay unavailable")
+		return nil
+	}
+	relay := dictation.New(tmuxPath, filepath.Join(dir, "dictation"), mic.UseSession)
+	relay.Unrecognized = func(screen string) { tuiwatch.Shared().Record("claude", "dictation", screen) }
+	relay.Person = strings.TrimSpace(os.Getenv("TMUXATLAS_DICTATION_PERSON"))
+	relay.Prune(ctx)
+	go relay.Warm(ctx)
+	return func(ctx context.Context, session, micID string, partial func(string)) (ws.DictationTake, error) {
+		take, err := relay.Start(ctx, session, micID, partial)
+		if err != nil {
+			return nil, err
+		}
+		return take, nil
+	}
+}
+
+func writeTUIWatch(w http.ResponseWriter, value any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	_ = json.NewEncoder(w).Encode(value)
 }

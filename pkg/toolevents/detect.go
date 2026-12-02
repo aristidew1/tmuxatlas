@@ -1,6 +1,7 @@
 package toolevents
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -8,25 +9,32 @@ import (
 	"strings"
 )
 
-// agentPattern defines how to identify an agent from process cmdline args
+const (
+	maxDetectDepth = 6
+	maxDetectPIDs  = 64
+)
+
+// agentPattern defines how to identify an agent from process cmdline args or executable.
 type agentPattern struct {
-	tool Tool
-	// match returns true if the cmdline args indicate this agent
-	match func(args []string) bool
+	tool  Tool
+	match func(pid int, args []string) bool
 }
 
 // agentPatterns lists known agent signatures to look for in the process tree.
-// Each pattern inspects the full cmdline (argv) of a process.
 var agentPatterns = []agentPattern{
 	{
 		tool: ToolClaude,
-		match: func(args []string) bool {
-			return matchBinaryName(args, "claude")
+		match: func(pid int, args []string) bool {
+			if matchBinaryName(args, "claude") {
+				return true
+			}
+			exe, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", pid))
+			return err == nil && strings.Contains(exe, "/claude/versions/")
 		},
 	},
 	{
 		tool: ToolCopilot,
-		match: func(args []string) bool {
+		match: func(_ int, args []string) bool {
 			// Copilot CLI runs as node — check if any arg contains "copilot"
 			if matchBinaryName(args, "copilot") {
 				return true
@@ -36,8 +44,10 @@ var agentPatterns = []agentPattern{
 	},
 	{
 		tool: ToolCodex,
-		match: func(args []string) bool {
-			if matchBinaryName(args, "codex") {
+		match: func(_ int, args []string) bool {
+			if matchBinaryName(args, "codex") ||
+				matchBinaryName(args, "codex-x86_64-unknown-linux-musl") ||
+				matchBinaryName(args, "codex-aarch64-unknown-linux-musl") {
 				return true
 			}
 			return matchNodeScript(args, "codex")
@@ -45,10 +55,32 @@ var agentPatterns = []agentPattern{
 	},
 	{
 		tool: ToolOpenCode,
-		match: func(args []string) bool {
+		match: func(_ int, args []string) bool {
 			return matchBinaryName(args, "opencode")
 		},
 	},
+	{
+		// Often started by a launcher, such as sh -> python3 -> agy_accounts.py -> agy.
+		tool: ToolAgy,
+		match: func(_ int, args []string) bool {
+			return matchBinaryName(args, "agy")
+		},
+	},
+}
+
+// PaneAgent names the agent running in a pane, from its foreground command or
+// its process tree: a launcher or switch wrapper can hide the agent behind a
+// shell or Python process. It returns "" when no agent is running.
+func PaneAgent(currentCommand string, pid int) Tool {
+	switch tool := Tool(currentCommand); tool {
+	case ToolClaude, ToolCodex, ToolCopilot, ToolOpenCode, ToolAgy:
+		return tool
+	}
+	if pid <= 0 {
+		return ""
+	}
+	tool, _ := DetectAgentInProcessTree(pid)
+	return tool
 }
 
 // matchBinaryName checks if the first arg (the binary) has the given base name.
@@ -85,48 +117,102 @@ func matchNodeScript(args []string, name string) bool {
 	return false
 }
 
-// DetectAgentInProcessTree walks the process tree rooted at pid and returns
-// the first recognized agent tool found. Returns ("", false) if no agent
-// is detected. Only inspects direct children of the given PID.
+// DetectAgentInProcessTree walks the process tree rooted at pid (bounded BFS)
+// and returns the first recognized active agent tool found. Stopped or zombie
+// processes (e.g. Ctrl+Z suspended jobs) are skipped.
 func DetectAgentInProcessTree(pid int) (Tool, bool) {
-	children := getChildPIDs(pid)
-	for _, cpid := range children {
-		args := readCmdline(cpid)
-		if len(args) == 0 {
+	if pid <= 0 {
+		return "", false
+	}
+	type node struct {
+		pid   int
+		depth int
+	}
+	seen := map[int]bool{pid: true}
+	queue := make([]node, 0, 16)
+	for _, cpid := range getChildPIDs(pid) {
+		if !seen[cpid] {
+			seen[cpid] = true
+			queue = append(queue, node{pid: cpid, depth: 1})
+		}
+	}
+	visited := 0
+	for len(queue) > 0 && visited < maxDetectPIDs {
+		cur := queue[0]
+		queue = queue[1:]
+		visited++
+		if isStoppedOrZombie(cur.pid) {
 			continue
 		}
-		for _, pat := range agentPatterns {
-			if pat.match(args) {
-				return pat.tool, true
-			}
-		}
-		// Also check grandchildren (shell → node → copilot)
-		grandchildren := getChildPIDs(cpid)
-		for _, gpid := range grandchildren {
-			gargs := readCmdline(gpid)
-			if len(gargs) == 0 {
-				continue
-			}
+		if args := readCmdline(cur.pid); len(args) > 0 {
 			for _, pat := range agentPatterns {
-				if pat.match(gargs) {
+				if pat.match(cur.pid, args) {
 					return pat.tool, true
 				}
+			}
+		}
+		if cur.depth >= maxDetectDepth {
+			continue
+		}
+		for _, cpid := range getChildPIDs(cur.pid) {
+			if !seen[cpid] {
+				seen[cpid] = true
+				queue = append(queue, node{pid: cpid, depth: cur.depth + 1})
 			}
 		}
 	}
 	return "", false
 }
 
-// getChildPIDs returns the PIDs of all direct children of the given PID.
+func isStoppedOrZombie(pid int) bool {
+	raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		return false
+	}
+	end := bytes.LastIndexByte(raw, ')')
+	if end < 0 {
+		return false
+	}
+	fields := strings.Fields(string(raw[end+1:]))
+	if len(fields) == 0 {
+		return false
+	}
+	switch fields[0] {
+	case "T", "t", "Z":
+		return true
+	default:
+		return false
+	}
+}
+
+// getChildPIDs returns the PIDs of all direct children of the given PID across all its threads.
 // Uses /proc on Linux.
 func getChildPIDs(pid int) []int {
-	taskDir := fmt.Sprintf("/proc/%d/task/%d/children", pid, pid)
-	data, err := os.ReadFile(taskDir)
+	taskRoot := fmt.Sprintf("/proc/%d/task", pid)
+	threads, err := os.ReadDir(taskRoot)
 	if err != nil {
-		// Fallback: scan /proc for processes whose PPid matches
 		return getChildPIDsFallback(pid)
 	}
-	return parsePIDList(string(data))
+	seen := make(map[int]bool)
+	var children []int
+	readAny := false
+	for _, entry := range threads {
+		data, err := os.ReadFile(filepath.Join(taskRoot, entry.Name(), "children"))
+		if err != nil {
+			continue
+		}
+		readAny = true
+		for _, cpid := range parsePIDList(string(data)) {
+			if !seen[cpid] {
+				seen[cpid] = true
+				children = append(children, cpid)
+			}
+		}
+	}
+	if !readAny {
+		return getChildPIDsFallback(pid)
+	}
+	return children
 }
 
 // getChildPIDsFallback scans /proc/*/status for processes with matching PPid.

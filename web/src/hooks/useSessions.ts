@@ -9,7 +9,10 @@ export interface Pane {
   width: number
   height: number
   current_command: string
+  current_path?: string
   pid: number
+  /** The coding agent in the pane, found through its process tree. */
+  agent?: string
 }
 
 export interface Window {
@@ -28,10 +31,17 @@ export interface Session {
   host: string         // immutable host fingerprint
   host_name?: string   // peer display name
   host_online?: boolean
+  owner?: string | null
   windows: Window[]
   created: string
   attached: boolean
   last_activity: string
+}
+
+export interface FreeSession {
+  host: string
+  name: string
+  owner?: string | null
 }
 
 // Unique key for a session across hosts

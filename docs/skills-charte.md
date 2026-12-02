@@ -37,6 +37,33 @@ D'où la règle de la banque : une skill sert d'abord aux agents qui réfléchis
 agent en effort élevé, ou un modèle plus fort, la trouve dans son dossier sans qu'on la lui
 impose.
 
+### La règle vérifiée
+
+Un second banc a vérifié la règle telle qu'Atlas l'applique : la skill est imposée en
+effort bas, et seulement nommée en effort élevé ou avec Fable. Il a tourné avec 3 passes
+par cas et des dossiers aux noms neutres : rien ne disait à l'agent qu'il était testé, ni
+quelle variante il jouait. Deux correcteurs ont noté chaque piste à l'aveugle,
+indépendamment et dans un ordre différent. Ils ont pris la même décision sur les 216
+pistes. Ce sont deux instances du même modèle : la notation est stable, ce qui ne dit pas
+qu'un modèle d'une autre famille noterait pareil. Somme des importances trouvées, sur
+9 paires par configuration :
+
+| Configuration | La skill est… | Expert seul | Avec la skill | Paires gagnées / perdues | Tokens |
+|---|---|---|---|---|---|
+| Codex, effort bas | imposée | 89 | 112 | 5 / 0 | +13 % |
+| Opus 5.5, effort bas | imposée | 104 | 115 | 3 / 2 | +31 % |
+| Opus 5.5, effort élevé | nommée | 99 | 102 | 2 / 1 | +9 % |
+| Fable 5.2, effort bas | nommée | 127 | 125 | 0 / 1 | +8 % |
+
+- **Imposée en effort bas, la skill aide** : +26 % pour Codex, +11 % pour Opus. Pour Opus,
+  le gain coûte cher en tokens.
+- **Seulement nommée, elle ne gêne pas les modèles forts.** Au premier banc, son texte
+  imposé à Opus en effort élevé lui faisait perdre des points (74 contre 70). Fable trouve
+  déjà presque tout seul : le dépôt de test reste trop facile pour mesurer un gain chez lui.
+- **La bride reste à surveiller pour Codex.** Sans la skill, ses passes trouvent 5 vrais
+  défauts hors du corrigé, contre 1 avec. Mais sans la skill, elles trouvent aussi moins de
+  problèmes plantés, et chaque passe n'a que trois pistes. Les deux effets se mêlent.
+
 ## Ce qu'une skill contient
 
 **Du contexte que le modèle ne peut pas deviner.** Le droit français et européen, les usages
